@@ -13,6 +13,7 @@
 #' @param X Deprecated compatibility alias for `data`.
 #' @param prune Whether to drop tree tips that are absent from \code{data}.
 #'   When FALSE, the tree is retained and only shared data rows are returned.
+#'   Pruning a \code{simmap} tree uses \pkg{phytools} to preserve branch mappings.
 #' @param verbose Whether to print one short message when rows/tips are
 #'   removed.  A complete match is silent.
 #' @return A list with elements \code{tree}, \code{X}, \code{data},
@@ -52,14 +53,27 @@ match_tree_data <- function(tree, data = NULL, prune = TRUE, verbose = TRUE,
     stop("Fewer than two species are shared by tree and data.", call. = FALSE)
   }
 
-  matched_group <- if (isTRUE(prune) && length(matched) >= 2L) {
-    .prepared_tree_subset(
-      ctx, match(matched, tree_tips), need_matrix = FALSE
-    )
-  } else {
-    NULL
+  retain_subset <- isTRUE(prune) && length(matched) >= 2L
+  matched_group <- NULL
+  matched_tree <- tree
+  if (retain_subset) {
+    keep <- match(matched, tree_tips)
+    if (isTRUE(.return_group)) {
+      matched_group <- .prepared_tree_subset(ctx, keep, need_matrix = FALSE)
+      matched_tree <- matched_group$tree
+    } else if (length(keep) < ctx$n_tip && inherits(tree, "simmap") &&
+               identical(tree, .prepared_full_tree(ctx))) {
+      # Reuse annotated subsets only when they were pruned from the
+      # original tree and the current annotations still agree.
+      matched_tree <- .prepared_tree_subset(.validated_context(ctx, verify = FALSE),
+        keep, need_matrix = FALSE, current_annotations = TRUE)$tree
+    } else {
+      # Public matching returns annotations from the current tree. A
+      # numerical cache entry can predate changes to those annotations.
+      matched_tree <- .prune_to_retained_tips(tree, keep)
+    }
+    matched <- matched_tree$tip.label
   }
-  matched_tree <- if (is.list(matched_group)) matched_group$tree else tree
   removed_tree <- setdiff(tree_tips, matched_tree$tip.label)
   matched_X <- if (length(matched)) X0[matched, , drop = FALSE] else
     X0[FALSE, , drop = FALSE]

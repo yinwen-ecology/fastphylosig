@@ -74,6 +74,10 @@ fast_ace <- function(x, phy = NULL, type = "discrete", method = "ML", CI = TRUE,
 
   nb_tip <- length(phy$tip.label)
   nb_node <- .fast_ace_topology_guard(phy)
+  if (!is.atomic(x) || (!is.null(dim(x)) && (!is.matrix(x) || ncol(x) != 1L))) {
+    stop("x must be a categorical trait vector or one-column matrix.", call. = FALSE)
+  }
+  if (is.matrix(x)) x <- stats::setNames(x[, 1L], rownames(x))
   if (length(x) != nb_tip) {
     stop("length of trait data and tree tips do not match.", call. = FALSE)
   }
@@ -86,7 +90,7 @@ fast_ace <- function(x, phy = NULL, type = "discrete", method = "ML", CI = TRUE,
     }
     x <- x[phy$tip.label]
   }
-  if (is.numeric(x) && any(is.infinite(x) | is.nan(x))) {
+  if (.trait_has_nonfinite(x)) {
     stop("fast_ace cannot continue: x contains non-finite values other than NA.",
          call. = FALSE)
   }
@@ -98,7 +102,7 @@ fast_ace <- function(x, phy = NULL, type = "discrete", method = "ML", CI = TRUE,
   }
 
   .runtime_stage(runtime, "Preparing data...")
-  x <- droplevels(factor(x))
+  x <- droplevels(.trait_factor(x))
   lvls <- levels(x)
   nl <- nlevels(x)
   if (nl < 2L) {
@@ -176,10 +180,12 @@ fast_ace <- function(x, phy = NULL, type = "discrete", method = "ML", CI = TRUE,
   edge_length <- as.numeric(postorder$edge.length)
   workspace <- list(
     tip_label = postorder$tip.label,
+    tip_order = order(postorder$tip.label, method = "radix"),
     nb_tip = length(postorder$tip.label),
     nb_node = as.integer(nb_node),
     edge = edge,
-    edge_length = edge_length
+    edge_length = edge_length,
+    branch_unit = stats::median(edge_length)
   )
   if (isTRUE(include_fingerprint)) {
     workspace$fingerprint <- paste(
@@ -205,6 +211,45 @@ fast_ace <- function(x, phy = NULL, type = "discrete", method = "ML", CI = TRUE,
                                     estimate_se = TRUE,
                                     reuse_buffers = TRUE,
                                     fit_strategy = "default", recover_ard = FALSE) {
+  branch_unit <- workspace$branch_unit
+  if (is.null(branch_unit)) branch_unit <- stats::median(workspace$edge_length)
+  if (branch_unit < 1e-40 || branch_unit > 1e40) {
+    # A common change of time units leaves all transition matrices intact.
+    # Solve in moderate units so the optimizer and eigensolver do not see
+    # tiny branch lengths paired with unrepresentably large search bounds.
+    normalized <- workspace$edge_length / branch_unit
+    if (all(is.finite(normalized) & normalized > 0)) {
+      scaled_workspace <- workspace
+      scaled_workspace$edge_length <- normalized
+      scaled_workspace$branch_unit <- 1
+      scaled_workspace$native_pool <- NULL
+      scaled_ip <- ip * branch_unit
+      scaled_ip[!is.finite(scaled_ip) | scaled_ip < .01 | scaled_ip > 10] <- .1
+      restore_diagnostics <- function(diagnostics) {
+        if (!is.null(diagnostics$rate_scale_recovery)) {
+          diagnostics$rate_scale_recovery$branch_scale <-
+            diagnostics$rate_scale_recovery$branch_scale * branch_unit
+        }
+        .fast_ace_transform_diagnostic_rates(diagnostics, function(p) p / branch_unit)
+      }
+      result <- withCallingHandlers(
+        .fast_ace_fit_workspace_impl(tip_state, lvls, scaled_workspace,
+          scaled_ip, CI, marginal, estimate_se, reuse_buffers, fit_strategy, recover_ard),
+        warning = function(w) {
+          if (!is.null(w$diagnostics)) {
+            w$diagnostics <- restore_diagnostics(w$diagnostics)
+            warning(w)
+            invokeRestart("muffleWarning")
+          }
+        })
+      result$rates <- result$rates / branch_unit
+      result$se <- result$se / branch_unit
+      result$diagnostics <- restore_diagnostics(result$diagnostics)
+      result$diagnostics$branch_units <- list(scale = branch_unit,
+        rates_representable = all(is.finite(result$rates)))
+      return(result)
+    }
+  }
   rate <- workspace$rate
   par0 <- rep(ip, length.out = rate$np)
   prepared <- NULL
@@ -243,7 +288,6 @@ fast_ace <- function(x, phy = NULL, type = "discrete", method = "ML", CI = TRUE,
 
   # Optimize dimensionless transition intensities, retaining ip in the
   # physical inverse-branch units supplied by the caller.
-  branch_unit <- stats::median(workspace$edge_length)
   fit <- if (identical(fit_strategy, "multistart")) {
     .fast_ace_multistart(dev, par0, workspace)
   } else {
@@ -268,6 +312,11 @@ fast_ace <- function(x, phy = NULL, type = "discrete", method = "ML", CI = TRUE,
   if (identical(fit_strategy, "default")) {
     scale_dev <- if (recovery_guard) recovery_dev else dev
     fit <- .fast_ace_recheck_rate_scale(scale_dev, fit, par0, workspace)
+  }
+  if (!.fast_ace_valid_fit(fit)) {
+    stop(structure(list(message = "ACE rate optimization found no valid likelihood.",
+      call = NULL, convergence = fit$convergence, optimizer_message = fit$message),
+      class = c("fastphylosig_ace_fit_error", "error", "condition")))
   }
 
   rate_se <- rep(NaN, rate$np)
@@ -302,6 +351,23 @@ fast_ace <- function(x, phy = NULL, type = "discrete", method = "ML", CI = TRUE,
     message = fit$message
   )
   if (!is.null(fit$diagnostics)) obj$diagnostics <- fit$diagnostics
+  if (identical(workspace$model, "ER") && fit$convergence == 0L &&
+      is.finite(fit$par) && fit$par * branch_unit * workspace$nl > 1) {
+    # ACE sums over root states. At independence its log likelihood is
+    # -(number of observed tips - 1) * log(number of states).
+    independent <- 2 * (sum(!is.na(tip_state)) - 1) * log(workspace$nl)
+    gap <- independent - fit$objective
+    tolerance <- max(1e-7, 512 * .Machine$double.eps * (1 + abs(independent)))
+    if (is.finite(gap) && abs(gap) <= tolerance) {
+      doubled <- min(2 * fit$par, .Machine$double.xmax)
+      dev_doubled <- if (!is.null(prepared)) fast_ace_er_deviance_cpp(prepared, doubled) else
+        dev(doubled)
+      if (is.finite(dev_doubled) && abs(dev_doubled - independent) <= tolerance) {
+        obj$diagnostics$rate_identification <- list(status = "weak_at_independence",
+          independence_deviance_gap = gap, deviance_tolerance = tolerance)
+      }
+    }
+  }
   if(!is.null(fit$diagnostics$optimizer_retry)) {
     retry <- fit$diagnostics$optimizer_retry
     recovery_label <- if (!is.null(fit$diagnostics$rate_scale_recovery))
@@ -375,15 +441,38 @@ fast_ace <- function(x, phy = NULL, type = "discrete", method = "ML", CI = TRUE,
   # An invertible but indefinite Hessian is not a covariance matrix, even
   # when some (or all) inverse diagonal entries happen to be positive.
   if (!is.matrix(hessian) || !identical(dim(hessian), c(as.integer(np), as.integer(np))) ||
-      any(!is.finite(hessian)) || !isSymmetric(hessian)) return(unavailable())
-  positive <- try(chol(hessian), silent = TRUE)
-  if (inherits(positive, "try-error")) return(unavailable())
-  # Retain the established arithmetic for valid curvature. dev = -2 * loglik.
-  solved <- try(solve(hessian), silent = TRUE)
-  if (inherits(solved, "try-error") || any(!is.finite(solved)) ||
-      any(diag(solved) <= 0)) return(unavailable())
-  se <- information_unit * sqrt(2 * diag(solved))
-  if (any(!is.finite(se))) return(unavailable())
+      any(!is.finite(hessian)) || !isSymmetric(hessian) ||
+      !is.finite(information_unit) || information_unit <= 0) return(unavailable())
+
+  inverse_diagonal <- function(information) {
+    if (inherits(try(chol(information), silent = TRUE), "try-error")) return(NULL)
+    inverse <- try(solve(information), silent = TRUE)
+    if (inherits(inverse, "try-error") || any(!is.finite(inverse))) return(NULL)
+    variances <- diag(inverse)
+    if (any(variances <= 0)) NULL else variances
+  }
+  variances <- inverse_diagonal(hessian)
+  scale <- 1
+  if (is.null(variances)) {
+    magnitude <- max(abs(hessian))
+    if (magnitude == 0) return(unavailable())
+    scale <- 2^min(1023, floor(log2(magnitude)))
+    if (scale == 1) return(unavailable())
+    variances <- inverse_diagonal(hessian / scale)
+    if (is.null(variances)) return(unavailable())
+  }
+  # dev = -2 * loglik. Double the diagonal before the square root only
+  # when the product is representable, then undo both changes of units.
+  deviation <- sqrt(2 * variances)
+  large <- !is.finite(deviation)
+  deviation[large] <- 2 * sqrt(variances[large] / 2)
+  se <- (information_unit / sqrt(scale)) * deviation
+  out_of_range <- !is.finite(se) | se == 0
+  if (any(out_of_range)) {
+    se[out_of_range] <- exp(log(information_unit) +
+      (log(2) + log(variances[out_of_range]) - log(scale)) / 2)
+  }
+  if (any(!is.finite(se) | se <= 0)) return(unavailable())
   se
 }
 
@@ -398,10 +487,8 @@ fast_ace <- function(x, phy = NULL, type = "discrete", method = "ML", CI = TRUE,
       lower = rep(0, length(par0)), upper = rep(min(.Machine$double.xmax, 1e50 * branch_unit), length(par0)),
       control = control), error = identity)
     if (!inherits(z, "error")) z$par <- z$par / branch_unit
-    failed <- inherits(z, "error")
     attempts[[length(attempts) + 1L]] <<- list(label = label, start = start,
-      fit = z, valid = !failed && is.finite(z$objective) && z$objective < 1e49 &&
-        all(is.finite(z$par)) && all(z$par >= 0))
+      fit = z, valid = .fast_ace_valid_fit(z))
     z
   }
   first <- run(par0,"baseline")
@@ -441,16 +528,21 @@ fast_ace <- function(x, phy = NULL, type = "discrete", method = "ML", CI = TRUE,
 }
 
 .fast_ace_lik_anc_workspace <- function(y, workspace, ip = 0.1,
-                                        reuse_buffers = TRUE) {
+                                        reuse_buffers = TRUE, for_delta = FALSE) {
   y <- y[workspace$tip_label]
   if (!is.factor(y) || nlevels(y) != workspace$nl) {
     stop("ACE workspace does not match the categorical trait.", call. = FALSE)
   }
-  .fast_ace_fit_workspace(
+  fit <- .fast_ace_fit_workspace(
     tip_state = as.integer(y), lvls = levels(y), workspace = workspace,
     ip = ip, CI = TRUE, marginal = FALSE, estimate_se = FALSE,
-    reuse_buffers = reuse_buffers, recover_ard = TRUE
-  )$lik.anc
+    reuse_buffers = reuse_buffers, recover_ard = TRUE,
+    restore_states = !for_delta
+  )
+  probabilities <- fit$lik.anc
+  if (for_delta && !is.null(fit$diagnostics$rate_identification))
+    attr(probabilities, "rate_identification") <- fit$diagnostics$rate_identification
+  probabilities
 }
 
 .fast_ace_topology_guard <- function(phy) {

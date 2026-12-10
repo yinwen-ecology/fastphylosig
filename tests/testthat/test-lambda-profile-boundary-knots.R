@@ -63,3 +63,20 @@ test_that("scalar profile fallback preserves grid-by-trait orientation", {
     for (j in seq_len(p)) expect_equal(a[[j]]$logL,colSums(Y)[j]+a[[j]]$lambda)
   }
 })
+test_that("a lambda bound above double range is reported without a truncated fit", {
+  tree <- ape::stree(8L, "balanced")
+  tree$edge.length <- ifelse(tree$edge[, 2L] <= 8L, 1, 1e-309)
+  x <- stats::setNames(c(0, .1, 0, .1, 4, 4.2, 4, 4.2), tree$tip.label)
+  result <- fast_lambda(tree, x, test = TRUE, progress = FALSE)
+  expect_identical(result$status, "unrepresentable_lambda_bound")
+  expect_match(result$message, "exceeds double range")
+  expect_true(is.na(result$estimate) && is.na(result$P))
+  expect_null(result$lambda_profile)
+
+  crowns <- tree$edge[tree$edge[, 1L] == 9L, 2L]
+  tree$edge.length[tree$edge[, 1L] == crowns[2L] & tree$edge[, 2L] > 8L] <- 0.2
+  scan <- fast_hetero(tree, x, method = "lambda", nodes = crowns, min_tips = 3L,
+    progress = FALSE)
+  expect_identical(scan$clades$status, c("unrepresentable_lambda_bound", "ok"))
+  expect_true(is.finite(scan$clades$estimate[2L]))
+})

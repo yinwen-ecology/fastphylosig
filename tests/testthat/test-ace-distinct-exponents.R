@@ -11,7 +11,9 @@ test_that("distinct-length exponent batches preserve ACE values and RNG", {
       for(p in list(par,par*10,rep(0,length(par)),rep(-1,length(par)),par)) {
         set.seed(139);seed<-.Random.seed
         expected<-fast_ace_discrete_deviance_cpp(w$edge,w$edge_length,state,w$rate$rate_index,p,TRUE)
-        expect_identical(fast_ace_fit_deviance_cpp(ptr,p),expected)
+        before <- .ace_fit_recovery_counts(ptr)
+        expect_identical(fast_ace_fit_deviance_cpp(ptr,p),expected[[1L]])
+        .expect_ace_fit_recovery_counts(ptr, before, expected)
         expect_identical(.Random.seed,seed)
       }
       fast_ace_fit_release_cpp(ptr)

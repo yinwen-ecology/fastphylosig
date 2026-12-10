@@ -57,3 +57,45 @@ test_that("all detected disconnected components receive nonlinear root refinemen
                tolerance=1e-10)
   expect_true(ci$disconnected)
 })
+test_that("failed refinement keeps extreme-scale LR crossings inside the grid", {
+  maximum <- 1.4e308
+  drop <- stats::qchisq(0.95, df = 1) / 2
+  ci <- fastphylosig:::.lambda_profile_ci
+  unavailable <- function(z) NA_real_
+  profile <- data.frame(lambda = c(0, maximum), logL = c(100, 0))
+  expect_warning(right <- ci(profile, 0, 100, loglik = unavailable),
+                 "boundary refinement failed")
+  expect_equal(right$upper / maximum, drop / 100, tolerance = 1e-14)
+  expect_identical(right$lower, 0)
+
+  profile$logL <- rev(profile$logL)
+  expect_warning(left <- ci(profile, maximum, 100, loglik = unavailable),
+                 "boundary refinement failed")
+  expect_equal(left$lower / maximum, 1 - drop / 100, tolerance = 1e-14)
+  expect_identical(left$upper, maximum)
+
+  maximum <- .Machine$double.xmax
+  profile <- data.frame(lambda = c(0.375 * maximum, maximum), logL = c(-1e300, 0))
+  rounded <- ci(profile, maximum, 0)
+  expect_identical(rounded$lower, maximum)
+  expect_identical(rounded$upper, maximum)
+})
+
+test_that("lambda profile flags are validated in both public entry points", {
+  tree <- ape::stree(8L, "balanced")
+  tree$edge.length <- rep(1, nrow(tree$edge))
+  x <- stats::setNames(c(1, 3, 2, 7, 3, 6, 4, 8), tree$tip.label)
+  direct <- function(data, flag) fast_lambda(tree, data,
+    lambda_profile = flag, progress = FALSE)
+  dispatch <- function(data, flag) fast_signal(tree, data, method = "lambda",
+    lambda_profile = flag, progress = FALSE)
+  for (fit in list(direct, dispatch)) {
+    for (invalid in list(NA, "TRUE", c(TRUE, FALSE))) {
+      expect_error(fit(x, invalid), "lambda_profile must be TRUE, FALSE, or NULL")
+    }
+    expect_s3_class(fit(x, NULL)$lambda_profile, "data.frame")
+    expect_null(fit(x, FALSE)$lambda_profile)
+    expect_false("lambda_profile_fast" %in% names(fit(cbind(x), NULL)))
+    expect_true("lambda_profile_fast" %in% names(fit(cbind(x), TRUE)))
+  }
+})

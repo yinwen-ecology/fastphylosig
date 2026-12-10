@@ -6,6 +6,7 @@
 
 #include <RcppArmadillo.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cfenv>
@@ -17,8 +18,10 @@
 #include "numeric_utils.h"
 #include "ace_exponent_cache.h"
 #include "d_kernels.h"
+#include "d_brownian.h"
 #include "bounded_optimize.h"
 #include "heterogeneity_bounds.h"
+#include "tree_core.h"
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -27,6 +30,13 @@
 // [[Rcpp::depends(RcppArmadillo)]]
 
 namespace {
+
+struct PruningLayout {
+  int n_total, root;
+  bool polytomy;
+};
+
+PruningLayout pruning_layout(const Rcpp::IntegerMatrix& edge, const int n_tip);
 
 int effective_threads(const int n_threads) {
 #ifdef _OPENMP
@@ -309,13 +319,36 @@ struct AcePruningWorkspace {
   // encode -(work index + 1); distinct-only fits use edge rows directly.
   std::vector<int> exponent_edges;
   int batch_begin = 0, batch_end = 0;
+  double smallest_length = -1, largest_length = -1;
+  unsigned observed_states = 0;
   AceTransitionWorkspace transition;
   AceExponentCache eigen_exponents;
   arma::vec left, right, product;
-  bool initialized = false;
+  bool initialized = false, topology_validated = false;
   arma::uword er_recoveries = 0;
   arma::uword stable_recoveries = 0, probability_recoveries = 0;
 };
+
+void ace_validate_pruning(const Rcpp::IntegerMatrix& edge, const arma::vec& lengths,
+                          const Rcpp::IntegerVector& states, const Rcpp::IntegerMatrix& rate_index) {
+  if (states.size() > std::numeric_limits<int>::max() / 2) {
+    Rcpp::stop("tree has too many nodes for an integer representation.");
+  }
+  const int n_tip = static_cast<int>(states.size());
+  if (n_tip < 2 || edge.ncol() != 2 || edge.nrow() != 2 * (n_tip - 1)) {
+    Rcpp::stop("edge must be a postorder binary-tree edge matrix.");
+  }
+  if (pruning_layout(edge, n_tip).polytomy) {
+    Rcpp::stop("edge must be a postorder binary-tree edge matrix.");
+  }
+  if (lengths.n_elem != static_cast<arma::uword>(edge.nrow()) ||
+      !lengths.is_finite() || arma::any(lengths < 0)) {
+    Rcpp::stop("edge_length must contain one finite non-negative value per edge.");
+  }
+  if (rate_index.nrow() < 2 || rate_index.nrow() != rate_index.ncol()) {
+    Rcpp::stop("rate_index must be square with at least two states.");
+  }
+}
 
 struct AceFitWorkspace {
   Rcpp::IntegerMatrix edge, rate_index;
@@ -327,6 +360,7 @@ struct AceFitWorkspace {
                   const int requested_threads)
     : edge(Rcpp::clone(e)), rate_index(Rcpp::clone(rates)),
       tip_state(Rcpp::clone(states)), edge_length(lengths) {
+    scratch.topology_validated = true;
     // Exact repeated branch lengths only. Cache exponent vectors rather than
     // transition matrices, retaining the original multiplication/rounding.
     // Bound storage as in the Mk simulation cache. The slots and uncached
@@ -385,6 +419,18 @@ struct AceFitWorkspace {
   }
 };
 
+SEXP ace_fit_tag() {
+  static const SEXP tag = Rf_install("fastphylosig_ace_fit_workspace");
+  return tag;
+}
+
+Rcpp::XPtr<AceFitWorkspace> ace_fit_pointer(SEXP pointer) {
+  if (TYPEOF(pointer) != EXTPTRSXP || R_ExternalPtrTag(pointer) != ace_fit_tag()) {
+    Rcpp::stop("invalid ACE fit workspace.");
+  }
+  return Rcpp::XPtr<AceFitWorkspace>(pointer);
+}
+
 bool ace_is_er(const Rcpp::IntegerMatrix& index) {
   const int k = index.nrow();
   if (k < 2 || index.ncol() != k) return false;
@@ -396,7 +442,9 @@ bool ace_is_er(const Rcpp::IntegerMatrix& index) {
 void ace_er_transition_terms(const int k, const double q, const double length,
                              double& decay, double& mix) {
   // Zero branches stay identities even if k*q overflows at a finite rate.
-  const double exponent = length==0 ? 0 : -(k*q)*length;
+  const double scaled = k*q;
+  const double exponent = length == 0 ? 0 :
+    std::isfinite(scaled) ? -scaled*length : -k*(q*length);
   decay=std::exp(exponent); mix=-std::expm1(exponent)/k;
 }
 
@@ -567,8 +615,8 @@ bool ace_stable_eigensystem(const arma::cx_mat& gamma, const arma::cx_mat& inver
 
 // A tiny positive exit rate can lose relative accuracy in the unbalanced
 // spectral decomposition even when its eigenvectors pass the condition check.
-// Exact absorbing rows are handled well by the existing path. Enable this
-// additional guard only during an unfinished Delta ARD fit's bounded recovery.
+// Exact absorbing rows are handled by the existing path. A positive exit
+// below this threshold can lose its rare transition mass during cancellation.
 bool ace_near_absorbing_generator(const arma::mat& Q) {
   double largest=0, smallest=std::numeric_limits<double>::infinity();
   for (arma::uword i=0; i<Q.n_rows; ++i) {
@@ -579,18 +627,571 @@ bool ace_near_absorbing_generator(const arma::mat& Q) {
   return smallest < std::sqrt(std::numeric_limits<double>::epsilon())*largest;
 }
 
+constexpr double ace_short_exposure = 0x1p-13;
+constexpr double ace_short_direct_exposure = 0x1p-22;
+constexpr double ace_long_exposure = 0x1p16;
+constexpr double ace_weak_communication_ratio = 0x1p-20;
+
+double ace_largest_exit3(const arma::mat& Q) {
+  return std::max({-Q(0, 0), -Q(1, 1), -Q(2, 2)});
+}
+
+double ace_short_branch_limit(const double largest_exit, const double smallest_direct_rate) {
+  if (!(largest_exit > 0)) return 0;
+  const double two_step = ace_short_exposure / largest_exit;
+  // A positive direct rate gives a first-order transition. The wider
+  // two-step guard is only needed when a direct term is small or absent.
+  return smallest_direct_rate > 0 ?
+    std::min(two_step, ace_short_direct_exposure / smallest_direct_rate) : two_step;
+}
+
+bool ace_weak_incoming_state3(const arma::mat& Q, const double largest_exit) {
+  const double threshold = std::sqrt(std::numeric_limits<double>::epsilon()) * largest_exit;
+  for (int i = 0; i < 3; ++i) {
+    const double incoming = Q((i + 1) % 3, i) + Q((i + 2) % 3, i);
+    if (incoming > 0 && incoming < threshold) return true;
+  }
+  return false;
+}
+
+struct AceCommunication {
+  bool weak = false;
+  int maximum_shortest_path = 0;
+};
+
+AceCommunication ace_communication(const arma::mat& Q, const double threshold,
+                                   const bool measure_paths = false) {
+  // A state can have ordinary exit and entry totals while communicating only
+  // weakly with a different group. Spectral subtraction can erase that mass.
+  // Check only positive weak links without a path through stronger rates.
+  const auto k = Q.n_rows;
+  std::vector<int> distance;
+  std::vector<arma::uword> queue;
+  int longest = 0;
+  for (arma::uword source = 0; source < k; ++source) {
+    if (!measure_paths) {
+      bool has_weak_link = false;
+      for (arma::uword dest = 0; dest < k && !has_weak_link; ++dest)
+        has_weak_link = Q(source, dest) > 0 && Q(source, dest) < threshold;
+      if (!has_weak_link) continue;
+    }
+    distance.assign(k, -1);
+    distance[source] = 0;
+    queue.assign(1, source);
+    for (std::size_t i = 0; i < queue.size(); ++i) {
+      const arma::uword state = queue[i];
+      const int next_distance = distance[state] + 1;
+      for (arma::uword dest = 0; dest < k; ++dest) {
+        const double rate = Q(state, dest);
+        if (distance[dest] >= 0 || !(rate > 0) || rate < threshold) continue;
+        distance[dest] = next_distance;
+        longest = std::max(longest, next_distance);
+        queue.push_back(dest);
+      }
+    }
+    for (arma::uword dest = 0; dest < k; ++dest)
+      if (distance[dest] < 0 && Q(source, dest) > 0 && Q(source, dest) < threshold)
+        return {true, 0};
+  }
+  return {false, longest};
+}
+
+bool ace_supports_states3(const arma::mat& Q, const unsigned observed_states) {
+  // On a positive-length edge, P(i,j)>0 exactly when j is reachable from i.
+  // A candidate root can retain its state on internal branches, then reach
+  // every observed tip state. Conversely any observed path begins at the root.
+  std::array<unsigned, 3> reachable{1u, 2u, 4u};
+  for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
+    if (Q(i, j) > 0) reachable[i] |= 1u << j;
+  for (int k = 0; k < 3; ++k) for (int i = 0; i < 3; ++i)
+    if (reachable[i] & (1u << k)) reachable[i] |= reachable[k];
+  return std::any_of(reachable.begin(), reachable.end(),
+    [&](unsigned states) { return (states & observed_states) == observed_states; });
+}
+
 bool ace_valid_transition(const arma::mat& P, const double tolerance = 1e-8) {
   return P.is_finite() && P.min() >= -tolerance &&
     arma::max(arma::abs(arma::sum(P,1)-1.0)) <= tolerance;
 }
 
-arma::mat ace_stable_transition(const arma::mat& Q, const double length) {
+using AceStateValues3 = std::array<long double, 3>;
+using AceTransition3 = std::array<long double, 9>;
+
+long double ace_log_add(const long double x, const long double y) {
+  const long double hi = std::max(x, y), lo = std::min(x, y);
+  return lo == -std::numeric_limits<long double>::infinity() ?
+    hi : hi + std::log1p(std::exp(lo - hi));
+}
+
+long double ace_log_sum(const AceStateValues3& x) {
+  return ace_log_add(ace_log_add(x[0], x[1]), x[2]);
+}
+
+long double ace_log_normalize(long double* values, std::size_t k) {
+  const long double maximum = *std::max_element(values, values + k);
+  if (!std::isfinite(maximum)) return maximum;
+  long double sum = -std::numeric_limits<long double>::infinity();
+  for (std::size_t i = 0; i < k; ++i) {
+    values[i] -= maximum;
+    sum = ace_log_add(sum, values[i]);
+  }
+  for (std::size_t i = 0; i < k; ++i) values[i] -= sum;
+  return maximum + sum;
+}
+
+// Uniformize at intensity <= 1, then square stochastic matrices. The log
+// representation also preserves probabilities below the floating-point range.
+template<bool Log = false>
+bool ace_uniformized_matrix3(const arma::mat& Q, const double length, AceTransition3& out) {
+  const long double zero = Log ? -std::numeric_limits<long double>::infinity() : 0;
+  const long double one = Log ? 0 : 1;
+  std::array<long double, 3> exits{};
+  if (!std::isfinite(length) || length < 0) return false;
+  for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) if (i != j) {
+    const double rate = Q(i, j);
+    if (rate < 0 || !std::isfinite(rate)) return false;
+    exits[i] += rate;
+  }
+  const long double rate = *std::max_element(exits.begin(), exits.end());
+  if (!std::isfinite(rate)) return false;
+  if (rate == 0 || length == 0) {
+    out.fill(zero);
+    for (int i = 0; i < 3; ++i) out[3*i+i] = one;
+    return true;
+  }
+  int rate_exponent, length_exponent;
+  const long double rate_fraction = std::frexp(rate, &rate_exponent);
+  const long double length_fraction = std::frexp(static_cast<long double>(length), &length_exponent);
+  const int exponent = rate_exponent + length_exponent;
+  const int squarings = std::max(0, exponent);
+  const long double mu = std::ldexp(rate_fraction * length_fraction, exponent - squarings);
+  const long double log_rate = Log ? std::log(rate) : 0;
+  const long double log_mu = Log ? std::log(rate_fraction * length_fraction) +
+    (exponent - squarings) * std::log(2.0L) : 0;
+  AceTransition3 base, power;
+  power.fill(zero);
+  for (int i = 0; i < 3; ++i) {
+    power[3*i+i] = one;
+    for (int j = 0; j < 3; ++j) {
+      const long double value = i == j ? rate - exits[i] : Q(i, j);
+      if constexpr (Log)
+        base[3*i+j] = value > 0 ? std::log(value) - log_rate : zero;
+      else
+        base[3*i+j] = value / rate;
+    }
+  }
+  const auto multiply = [&](const AceTransition3& a, const AceTransition3& b) {
+    AceTransition3 product;
+    product.fill(zero);
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) for (int k = 0; k < 3; ++k) {
+      if constexpr (Log) product[3*i+j] = ace_log_add(product[3*i+j], a[3*i+k] + b[3*k+j]);
+      else product[3*i+j] += a[3*i+k] * b[3*k+j];
+    }
+    return product;
+  };
+  const auto normalize = [](AceTransition3& P) {
+    for (int i = 0; i < 9; i += 3) {
+      if constexpr (Log) {
+        const long double total = ace_log_sum({P[i], P[i+1], P[i+2]});
+        for (int j = i; j < i+3; ++j) P[j] -= total;
+      } else {
+        const long double total = P[i] + P[i+1] + P[i+2];
+        for (int j = i; j < i+3; ++j) P[j] /= total;
+      }
+    }
+  };
+  // For an off-diagonal entry every walk uses the direct edge or the two
+  // edges through the third state. Counting their positions bounds the
+  // relative omitted mass by the Poisson-series tail from degree 21.
+  // At intensity <= 2^-12, seven terms suffice for this same precision.
+  const int degree = mu <= 0x1p-12L ? 7 : 22;
+  out = power;
+  long double weight = one;
+  for (int n = 1; n <= degree; ++n) {
+    power = multiply(power, base);
+    if constexpr (Log) {
+      weight += log_mu - std::log(static_cast<long double>(n));
+      for (int j = 0; j < 9; ++j) out[j] = ace_log_add(out[j], weight + power[j]);
+    } else {
+      weight *= mu / n;
+      for (int j = 0; j < 9; ++j) out[j] += weight * power[j];
+    }
+  }
+  normalize(out);
+  for (int n = 0; n < squarings; ++n) {
+    AceTransition3 next = multiply(out, out);
+    normalize(next);
+    if (next == out) break;
+    out = next;
+  }
+  return true;
+}
+
+bool ace_uniformized_transition3(const arma::mat& Q, const double length, arma::mat& out) {
+  AceTransition3 P;
+  bool log_ratios = false;
+  if constexpr (std::numeric_limits<long double>::min_exponent ==
+                std::numeric_limits<double>::min_exponent) {
+    const double exit = ace_largest_exit3(Q);
+    if (exit > 0) for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
+      if (i != j && Q(i, j) > 0 && Q(i, j) / exit < std::numeric_limits<double>::min())
+        log_ratios = true;
+  }
+  if (!(log_ratios ? ace_uniformized_matrix3<true>(Q, length, P) :
+                    ace_uniformized_matrix3(Q, length, P))) return false;
+  out.set_size(3, 3);
+  for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
+    out(i, j) = static_cast<double>(log_ratios ? std::exp(P[3*i+j]) : P[3*i+j]);
+  return out.is_finite();
+}
+
+class AceUniformization {
+ public:
+  explicit AceUniformization(const arma::mat& Q) : Q_(Q) {}
+
+  bool transition(double length, arma::mat& out) {
+    if (Q_.n_rows == 3) return ace_uniformized_transition3(Q_, length, out);
+    if (!std::isfinite(length) || length < 0) return false;
+    if (!prepared_) prepare();
+    if (!valid_) return false;
+    out.eye(Q_.n_rows, Q_.n_cols);
+    if (rate_ == 0 || length == 0) return true;
+    if (log_ratios_) {
+      std::vector<long double> log_P;
+      int remaining = 0;
+      if (!transition_log(length, log_P, &remaining)) return false;
+      for (arma::uword i = 0; i < Q_.n_rows; ++i) for (arma::uword j = 0; j < Q_.n_cols; ++j)
+        out(i, j) = static_cast<double>(std::exp(log_P[i * Q_.n_cols + j]));
+      return square_probabilities(out, remaining);
+    }
+
+    int time_exp;
+    const double fraction = rate_fraction_ * std::frexp(length, &time_exp);
+    const int exponent = rate_exp_ + time_exp, squares = std::max(0, exponent);
+    const double mu = std::ldexp(fraction, exponent - squares);
+    // Every nonzero entry has a simple path of length d <= k-1. The
+    // positions of its d transitions in longer walks bound the relative
+    // omitted mass by the Poisson tail from degree-d+1 at intensity mu.
+    const auto degree = Q_.n_rows - 1 + (mu <= 0x1p-12 ? 6 : 22);
+    arma::mat power;
+    if (powers_.empty()) power = out;
+    double weight = 1;
+    for (arma::uword i = 1; i <= degree; ++i) {
+      weight *= mu / i;
+      if (weight == 0) break;
+      if (powers_.empty()) {
+        power = power * base_;
+        out += weight * power;
+      } else {
+        if (i == powers_.size()) {
+          arma::mat next = powers_.back() * base_;
+          powers_.push_back(std::move(next));
+        }
+        out += weight * powers_[i];
+      }
+    }
+    normalize(out);
+    return square_probabilities(out, squares);
+  }
+
+  bool transition_log(double length, std::vector<long double>& out,
+                      int* remaining_squares = nullptr) {
+    if (!std::isfinite(length) || length < 0) return false;
+    if (!prepared_) prepare();
+    if (!valid_) return false;
+    const std::size_t k = Q_.n_rows, size = Q_.n_elem;
+    const long double zero = -std::numeric_limits<long double>::infinity();
+    out.assign(size, zero);
+    for (std::size_t i = 0; i < size; i += k+1) out[i] = 0;
+    if (rate_ == 0 || length == 0) return true;
+    if (log_base_.empty()) {
+      const long double log_rate = std::log(static_cast<long double>(rate_));
+      log_base_.resize(size, zero);
+      for (std::size_t i = 0; i < k; ++i) for (std::size_t j = 0; j < k; ++j) {
+        const double weight = i == j ? rate_ + Q_(i, i) : Q_(i, j);
+        if (weight > 0) log_base_[i*k+j] = std::log(static_cast<long double>(weight)) - log_rate;
+      }
+    }
+    int time_exp;
+    const long double fraction = static_cast<long double>(rate_fraction_) *
+      std::frexp(length, &time_exp);
+    const int exponent = rate_exp_ + time_exp, squares = std::max(0, exponent);
+    const long double log_mu = std::log(fraction) + (exponent - squares) * std::log(2.0L);
+    const auto multiply = [&](const auto& a, const auto& b, auto& next) {
+      std::fill(next.begin(), next.end(), zero);
+      for (std::size_t i = 0; i < k; ++i) for (std::size_t j = 0; j < k; ++j) {
+        const long double left = a[i*k+j];
+        if (left == zero) continue;
+        for (std::size_t l = 0; l < k; ++l)
+          next[i*k+l] = ace_log_add(next[i*k+l], left + b[j*k+l]);
+      }
+    };
+    const auto normalize_log = [&](auto& p) {
+      for (std::size_t i = 0; i < size; i += k) {
+        long double total = zero;
+        for (std::size_t j = i; j < i+k; ++j) total = ace_log_add(total, p[j]);
+        for (std::size_t j = i; j < i+k; ++j) p[j] -= total;
+      }
+    };
+    std::vector<long double> power = out, next(size);
+    // Use the same relative Poisson-tail bound as probability-space
+    // uniformization. Keep the rates on a log scale until the last square.
+    const std::size_t degree = k - 1 + (log_mu <= -12 * std::log(2.0L) ? 6 : 22);
+    long double weight = 0;
+    for (std::size_t i = 1; i <= degree; ++i) {
+      if ((i & 31) == 0) Rcpp::checkUserInterrupt();
+      multiply(power, log_base_, next);
+      power.swap(next);
+      weight += log_mu - std::log(static_cast<long double>(i));
+      for (std::size_t j = 0; j < size; ++j) out[j] = ace_log_add(out[j], weight + power[j]);
+    }
+    normalize_log(out);
+    // Once every reachable entry is safely representable, the probability
+    // caller can finish with the existing BLAS squaring. The log pruning
+    // caller keeps the full log result, including tiny conditional masses.
+    const long double cutoff = -950 * std::log(2.0L);
+    for (int i = 0; i < squares; ++i) {
+      if (remaining_squares && std::all_of(out.begin(), out.end(),
+          [&](long double value) { return value == zero || value >= cutoff; })) {
+        *remaining_squares = squares - i;
+        break;
+      }
+      if ((i & 63) == 0) Rcpp::checkUserInterrupt();
+      multiply(out, out, next);
+      normalize_log(next);
+      if (out == next) break;
+      out.swap(next);
+    }
+    return true;
+  }
+
+ private:
+  void prepare() {
+    prepared_ = true;
+    rate_ = -Q_.diag().min();
+    if (!std::isfinite(rate_) || rate_ < 0) return;
+    valid_ = rate_ == 0;
+    if (valid_) return;
+    rate_fraction_ = std::frexp(rate_, &rate_exp_);
+    base_.set_size(Q_.n_rows, Q_.n_cols);
+    for (arma::uword j = 0; j < Q_.n_cols; ++j) for (arma::uword i = 0; i < Q_.n_rows; ++i) {
+      base_(i, j) = Q_(i, j) / rate_ + (i == j ? 1.0 : 0.0);
+      // Once a positive rate is rounded away at the starting intensity,
+      // any number of squarings leaves that path absent.
+      log_ratios_ = log_ratios_ || (i != j && Q_(i, j) > 0 &&
+        base_(i, j) < std::numeric_limits<double>::min());
+    }
+    valid_ = base_.is_finite() && base_.min() >= 0;
+    // All branches in this evaluation share B. Bound the retained powers
+    // independently of the number of tips or distinct branch lengths.
+    if (valid_ && !log_ratios_ &&
+        static_cast<double>(Q_.n_rows + 22) * Q_.n_elem * sizeof(double) <=
+        2 * 1024 * 1024) {
+      powers_.reserve(Q_.n_rows + 22);
+      powers_.emplace_back(arma::eye(Q_.n_rows, Q_.n_cols));
+    }
+  }
+
+  static void normalize(arma::mat& P) {
+    const arma::vec total = arma::sum(P, 1);
+    P.each_col() /= total;
+  }
+
+  static bool square_probabilities(arma::mat& out, int squares) {
+    for (int i = 0; i < squares; ++i) {
+      arma::mat next = out * out;
+      normalize(next);
+      if (arma::all(arma::vectorise(next == out))) break;
+      out = std::move(next);
+    }
+    return out.is_finite();
+  }
+
+  const arma::mat& Q_;
+  arma::mat base_;
+  std::vector<arma::mat> powers_;
+  std::vector<long double> log_base_;
+  double rate_ = 0, rate_fraction_ = 0;
+  int rate_exp_ = 0;
+  bool prepared_ = false, valid_ = false, log_ratios_ = false;
+};
+
+struct AceGenericExposure {
+  double short_length = 0;
+  double long_length = std::numeric_limits<double>::infinity();
+  bool weak = false;
+  double communication_threshold = 0;
+};
+
+AceGenericExposure ace_generic_exposure(const arma::mat& Q, const arma::vec& rates) {
+  const double largest = -Q.diag().min();
+  if (!(largest > 0) || !std::isfinite(largest)) return {};
+  const double threshold = std::sqrt(std::numeric_limits<double>::epsilon()) * largest;
+  bool weak = ace_near_absorbing_generator(Q);
+  for (arma::uword j = 0; j < Q.n_cols && !weak; ++j) {
+    double incoming = 0;
+    for (arma::uword i = 0; i < Q.n_rows; ++i)
+      if (i != j) incoming += Q(i, j);
+    weak = incoming > 0 && incoming < threshold;
+  }
+  const double smallest_rate = rates.min();
+  const double communication_threshold = ace_weak_communication_ratio * largest;
+  double short_length = ace_short_branch_limit(largest, smallest_rate);
+  if (!weak && smallest_rate < communication_threshold) {
+    const auto communication = ace_communication(Q, communication_threshold, Q.n_rows > 3);
+    weak = communication.weak;
+    const int steps = communication.maximum_shortest_path;
+    if (!weak && steps > 2) {
+      // A path requiring d jumps has probability at most (exit*t)^d/d!
+      // by Poisson domination. Broaden the short-time guard where a
+      // multi-step transition can fall below the spectral noise floor.
+      const double short_exposure = std::exp((std::log(0x1p-24) + std::lgamma(steps + 1.0)) / steps);
+      short_length = std::max(short_length, short_exposure / largest);
+    }
+  }
+  return {short_length, ace_long_exposure / largest, weak, communication_threshold};
+}
+
+bool ace_short_log_required(const arma::mat& Q, const arma::vec& rates, const arma::vec& lengths,
+                            double shortest, int k, const AceGenericExposure& exposure) {
+  if (shortest == 0) {
+    shortest = std::numeric_limits<double>::infinity();
+    for (double length : lengths) if (length > 0) shortest = std::min(shortest, length);
+    if (shortest >= exposure.short_length) return false;
+  }
+  // For a path of at most d jumps, d! <= d^d. Switch before multiplying
+  // two transitions could lose a conditional state while the node's total
+  // likelihood stays positive. Skip weak links with stronger alternatives.
+  const double minimum_rate = exposure.weak ? 0 : exposure.communication_threshold;
+  double smallest_rate = std::numeric_limits<double>::infinity();
+  for (double rate : rates) if (rate > 0 && rate >= minimum_rate)
+    smallest_rate = std::min(smallest_rate, rate);
+  const auto cutoff = [shortest](double d) {
+    return (d * std::exp2(-450 / d)) / shortest;
+  };
+  if (smallest_rate >= cutoff(k - 1)) return false;
+  // Only inspect paths when the trivial graph bound is inconclusive. Dense
+  // generators have one-step paths, even when k is large.
+  const int steps = ace_communication(Q, minimum_rate, true).maximum_shortest_path;
+  return steps > 0 && smallest_rate < cutoff(steps);
+}
+
+template<class Matrix, class Transition>
+double ace_log_pruning(const Rcpp::IntegerMatrix& edge, const arma::vec& lengths,
+                       const Rcpp::IntegerVector& tip_state, const std::size_t k,
+                       arma::mat* out_liks, const bool marginal,
+                       const bool cache_matrices, const Transition& transition) {
+  const long double zero = -std::numeric_limits<long double>::infinity();
+  const int nt = tip_state.size(), nn = 2*nt - 1, ne = edge.nrow();
+  const bool need_joint = out_liks && !marginal;
+  std::vector<long double> inside(static_cast<std::size_t>(nn) * k, zero);
+  // Cache the small three-state matrices. For larger state spaces recompute
+  // internal transitions on the downpass to bound storage by O(nodes * k).
+  std::vector<Matrix> saved(need_joint && cache_matrices ? nn - nt : 0);
+  std::vector<long double> messages(need_joint ? static_cast<std::size_t>(ne) * k : 0);
+  std::vector<long double> left_message(k), right_message(k);
+  Matrix temporary;
+  const auto row = [k](std::vector<long double>& values, int node) {
+    return values.data() + static_cast<std::size_t>(node) * k;
+  };
+  for (int i = 0; i < nt; ++i) {
+    auto* value = row(inside, i);
+    if (Rcpp::IntegerVector::is_na(tip_state[i])) std::fill_n(value, k, 0);
+    else value[tip_state[i]-1] = 0;
+  }
+  const auto send_up = [&](int e, int child, long double* out) {
+    auto& p = !saved.empty() && child >= nt ? saved[child-nt] : temporary;
+    if (!transition(lengths[e], p)) return zero;
+    const auto* child_lik = row(inside, child);
+    for (std::size_t i = 0; i < k; ++i) {
+      long double sum = zero;
+      for (std::size_t j = 0; j < k; ++j) sum = ace_log_add(sum, p[i*k+j] + child_lik[j]);
+      out[i] = sum;
+    }
+    const long double scale = ace_log_normalize(out, k);
+    if (need_joint) std::copy_n(out, k, row(messages, e));
+    return scale;
+  };
+  long double log_likelihood = 0;
+  for (int e = 0; e < ne; e += 2) {
+    if ((e & 127) == 0) Rcpp::checkUserInterrupt();
+    const int parent = edge(e, 0)-1, left = edge(e, 1)-1, right = edge(e+1, 1)-1;
+    if (parent < nt || parent >= nn || left < 0 || left >= nn || right < 0 || right >= nn)
+      Rcpp::stop("edge contains node numbers outside the expected range.");
+    const long double left_scale = send_up(e, left, left_message.data());
+    const long double right_scale = send_up(e+1, right, right_message.data());
+    if (!std::isfinite(left_scale) || !std::isfinite(right_scale)) return -zero;
+    auto* value = row(inside, parent);
+    for (std::size_t i = 0; i < k; ++i) value[i] = left_message[i] + right_message[i];
+    const long double scale = ace_log_normalize(value, k);
+    if (!std::isfinite(scale)) return -zero;
+    log_likelihood += left_scale + right_scale + scale;
+  }
+  if (out_liks && std::abs(log_likelihood) * std::numeric_limits<long double>::epsilon() > 1e-9L) {
+    // The objective is still accurate relative to its magnitude. Absolute
+    // errors on its scale can nevertheless swamp posterior log-odds.
+    Rcpp::stop("ancestral probabilities cannot be resolved at this log-likelihood scale.");
+  }
+  if (need_joint) {
+    // Outside messages combine the parent context and the child's sibling.
+    // This is equivalent to the usual posterior recursion without dividing
+    // by an underflowed child contribution or conditioning on a zero state.
+    std::vector<long double> outside(static_cast<std::size_t>(nn - nt) * k, 0);
+    const auto send_down = [&](int e, int sibling, const long double* context) {
+      const int child = edge(e, 1)-1;
+      if (child < nt) return true;
+      if (saved.empty() && !transition(lengths[e], temporary)) return false;
+      const auto& p = saved.empty() ? temporary : saved[child-nt];
+      const auto* s = row(messages, sibling);
+      auto* value = row(outside, child-nt);
+      for (std::size_t j = 0; j < k; ++j) {
+        long double sum = zero;
+        for (std::size_t i = 0; i < k; ++i) sum = ace_log_add(sum, context[i] + s[i] + p[i*k+j]);
+        value[j] = sum;
+      }
+      return std::isfinite(ace_log_normalize(value, k));
+    };
+    for (int e = ne - 2; e >= 0; e -= 2) {
+      if ((e & 127) == 0) Rcpp::checkUserInterrupt();
+      const auto* context = row(outside, edge(e, 0)-1-nt);
+      if (!send_down(e, e+1, context) || !send_down(e+1, e, context)) return -zero;
+    }
+    for (int node = nt; node < nn; ++node) {
+      auto* value = row(inside, node);
+      const auto* prior = row(outside, node-nt);
+      for (std::size_t i = 0; i < k; ++i) value[i] += prior[i];
+    }
+  }
+  if (out_liks) {
+    out_liks->set_size(nn - nt, k);
+    for (int node = nt; node < nn; ++node) {
+      auto* value = row(inside, node);
+      if (!std::isfinite(ace_log_normalize(value, k))) return -zero;
+      for (std::size_t i = 0; i < k; ++i)
+        (*out_liks)(node-nt, i) = static_cast<double>(std::exp(value[i]));
+    }
+  }
+  return static_cast<double>(-2*log_likelihood);
+}
+
+double ace_log_pruning3(const Rcpp::IntegerMatrix& edge, const arma::vec& lengths,
+                       const Rcpp::IntegerVector& tip_state, const arma::mat& Q,
+                       arma::mat* out_liks, const bool marginal) {
+  return ace_log_pruning<AceTransition3>(edge, lengths, tip_state, 3, out_liks,
+    marginal, true, [&](double length, AceTransition3& p) {
+      return ace_uniformized_matrix3<true>(Q, length, p);
+    });
+}
+
+arma::mat ace_stable_transition(const arma::mat& Q, const double length,
+                                AceUniformization& uniformization) {
   arma::mat P;
   const double tolerance=std::min(1e-12,8.0*Q.n_rows*std::numeric_limits<double>::epsilon());
   bool ok=false;
   try { ok=arma::expmat(P,Q*length) && ace_valid_transition(P,1e-10) &&
     P.min()>=-tolerance && P.max()<=1+tolerance; }
   catch (const std::runtime_error&) { ok=false; }
+  if (!ok) ok = uniformization.transition(length, P);
   if (!ok) {
     // An invalid optimizer trial is a rejected objective, not an exception
     // that aborts the whole deterministic search.
@@ -622,27 +1223,22 @@ double ace_discrete_pruning_internal(const Rcpp::IntegerMatrix& edge,
                                      AcePruningWorkspace* scratch = NULL,
                                      const bool force_stable = false,
                                      const bool recovery_guard = false) {
+  AcePruningWorkspace local;
+  AcePruningWorkspace& ws = scratch == NULL ? local : *scratch;
+  if (!ws.topology_validated) {
+    ace_validate_pruning(edge, edge_length, tip_state, rate_index);
+    ws.topology_validated = true;
+  }
   const int n_tip = tip_state.size();
   const int n_node = n_tip - 1;
   const int n_total = n_tip + n_node;
   const int n_edge = edge.nrow();
   const int k = rate_index.nrow();
 
-  if (edge.ncol() != 2 || n_edge != 2 * n_node) {
-    Rcpp::stop("edge must be a postorder binary-tree edge matrix.");
-  }
-  if (edge_length.n_elem != static_cast<arma::uword>(n_edge)) {
-    Rcpp::stop("edge_length must have one value per edge.");
-  }
-  if (rate_index.ncol() != k) {
-    Rcpp::stop("rate_index must be square.");
-  }
-
-  AcePruningWorkspace local;
-  AcePruningWorkspace& ws = scratch == NULL ? local : *scratch;
   arma::mat& liks = ws.liks;
   if (!ws.initialized) {
     liks.zeros(n_total, k);
+    ws.observed_states = 0;
     for (int i = 0; i < n_tip; ++i) {
       if (Rcpp::IntegerVector::is_na(tip_state[i])) {
         liks.row(i).ones();
@@ -652,6 +1248,7 @@ double ace_discrete_pruning_internal(const Rcpp::IntegerMatrix& edge,
           Rcpp::stop("tip_state values must be 1-based state indices.");
         }
         liks(i, state - 1) = 1.0;
+        if (k == 3) ws.observed_states |= 1u << (state - 1);
       }
     }
     ws.initialized = true;
@@ -660,13 +1257,82 @@ double ace_discrete_pruning_internal(const Rcpp::IntegerMatrix& edge,
   arma::cx_vec& lambda = ws.lambda;
   arma::cx_mat& gamma = ws.gamma;
   arma::cx_mat& inv_gamma = ws.inv_gamma;
-  bool analytic_er = false, stable = force_stable ||
-    (recovery_guard && ace_near_absorbing_generator(Q));
+  const bool three_state_ard = k == 3 && par.n_elem == 6;
+  const bool generic_ard = !three_state_ard && par.n_elem > 1;
+  const bool check_near_absorbing = recovery_guard || three_state_ard;
+  const double largest_exit = three_state_ard ? ace_largest_exit3(Q) : 0;
+  double short_length = 0, long_length = std::numeric_limits<double>::infinity();
+  double minimum_scale = 0;
+  bool weak_communication = false;
+  if (ws.smallest_length < 0 && n_edge > 0) {
+    const auto range = std::minmax_element(edge_length.begin(), edge_length.end());
+    ws.smallest_length = *range.first;
+    ws.largest_length = *range.second;
+  }
+  if (three_state_ard && n_edge > 0) {
+    double smallest_positive_rate = std::numeric_limits<double>::infinity();
+    bool has_zero_rate = false;
+    for (double rate : par) {
+      if (rate > 0) smallest_positive_rate = std::min(smallest_positive_rate, rate);
+      else has_zero_rate = true;
+    }
+    if (has_zero_rate && !ace_supports_states3(Q, ws.observed_states))
+      return std::numeric_limits<double>::infinity();
+    // A two-step transition is O((rate * length)^2). At short times,
+    // subtracting spectral terms near identity can erase that probability.
+    if (largest_exit > 0) {
+      const double threshold = ace_short_branch_limit(largest_exit,
+        has_zero_rate ? 0 : smallest_positive_rate);
+      if (ws.smallest_length < threshold) short_length = threshold;
+      // At large exposures, a numerically nonzero stationary eigenvalue can
+      // scale the entire spectral transition matrix. Use stochastic squaring.
+      long_length = ace_long_exposure / largest_exit;
+    }
+    // A pair of two-step messages can multiply four small transition
+    // factors. Allow headroom before the product reaches double underflow.
+    if (smallest_positive_rate < 0x1p-250 / ws.largest_length) {
+      ++ws.stable_recoveries;
+      return ace_log_pruning3(edge, edge_length, tip_state, Q, out_liks, marginal);
+    }
+    // An isolated short branch can be handled in probability space as long
+    // as the observed pruning scales retain enough room above underflow.
+    if (smallest_positive_rate < 0x1p-250 / ws.smallest_length)
+      minimum_scale = 0x1p-960;
+    const double communication_threshold = ace_weak_communication_ratio * largest_exit;
+    if (smallest_positive_rate < communication_threshold)
+      weak_communication = ace_communication(Q, communication_threshold).weak;
+  }
+  const auto exposure = generic_ard ? ace_generic_exposure(Q, par) : AceGenericExposure{};
+  if (generic_ard) {
+    short_length = exposure.short_length;
+    long_length = exposure.long_length;
+    minimum_scale = 0x1p-960;
+  }
+  const bool extreme_edges = ws.smallest_length < short_length || ws.largest_length > long_length;
+  AceUniformization uniformization(Q);
+  const auto log_prune_generic = [&]() {
+    ++ws.stable_recoveries;
+    return ace_log_pruning<std::vector<long double>>(edge, edge_length,
+      tip_state, k, out_liks, marginal, false,
+      [&](double length, std::vector<long double>& p) {
+        return uniformization.transition_log(length, p);
+      });
+  };
+  if (generic_ard && ws.smallest_length < short_length &&
+      ace_short_log_required(Q, par, edge_length, ws.smallest_length, k, exposure))
+    return log_prune_generic();
   const auto recover_er = [&]() {
     return par.n_elem==1 && std::isfinite(par[0]) && par[0]>=0 && ace_is_er(rate_index);
   };
+  const bool er_direct = par.n_elem == 1 && n_edge > 0 &&
+    ws.smallest_length * par[0] < ace_short_direct_exposure && recover_er();
+  bool analytic_er = er_direct;
+  bool stable = !analytic_er && (force_stable || exposure.weak || weak_communication ||
+    (extreme_edges && (ws.largest_length < short_length || ws.smallest_length > long_length)) ||
+    (check_near_absorbing && ace_near_absorbing_generator(Q)) ||
+    (three_state_ard && ace_weak_incoming_state3(Q, largest_exit)));
   try {
-    if (!stable && !ace_eigen_decomp(Q, lambda, gamma, inv_gamma)) {
+    if (!stable && !analytic_er && !ace_eigen_decomp(Q, lambda, gamma, inv_gamma)) {
       analytic_er = recover_er(); stable = !analytic_er;
     }
   } catch (const std::runtime_error&) {
@@ -675,18 +1341,37 @@ double ace_discrete_pruning_internal(const Rcpp::IntegerMatrix& edge,
   if (!stable && !analytic_er && !ace_stable_eigensystem(gamma,inv_gamma)) {
     analytic_er = recover_er(); stable = !analytic_er;
   }
-  if (analytic_er) ++ws.er_recoveries;
-  if (stable) ++ws.stable_recoveries;
+  // The closed form is the primary calculation at small exposures. Preserve
+  // the existing recovery count for actual spectral failures.
+  if (analytic_er && !er_direct) ++ws.er_recoveries;
+  if (stable || extreme_edges) ++ws.stable_recoveries;
+  const auto transition_matrix = [&](const double length) {
+    if ((exposure.weak || weak_communication || length < short_length || length > long_length) && !analytic_er) {
+      arma::mat P;
+      if (uniformization.transition(length, P)) return P;
+    }
+    if (stable) return ace_stable_transition(Q, length, uniformization);
+    if (analytic_er) return ace_er_transition_matrix(k, par[0], length);
+    return ace_transition_matrix(lambda, gamma, inv_gamma, length);
+  };
+  const auto recover_numerical_failure = [&]() {
+    if (generic_ard && (stable || extreme_edges)) return log_prune_generic();
+    if (analytic_er || !three_state_ard)
+      return std::numeric_limits<double>::infinity();
+    if (stable) {
+      ++ws.stable_recoveries;
+      return ace_log_pruning3(edge, edge_length, tip_state, Q, out_liks, marginal);
+    }
+    return ace_discrete_pruning_internal(edge, edge_length, tip_state, rate_index,
+      par, out_liks, marginal, reuse_buffers, &ws, true, recovery_guard);
+  };
   double log_comp = 0.0;
   AceTransitionWorkspace& transition_workspace = ws.transition;
   arma::vec& v_left_reuse = ws.left;
   arma::vec& v_right_reuse = ws.right;
   arma::vec& v_reuse = ws.product;
-  if (reuse_buffers || analytic_er || stable) {
+  if (reuse_buffers) {
     transition_workspace.reset(static_cast<arma::uword>(k));
-    v_left_reuse.set_size(static_cast<arma::uword>(k));
-    v_right_reuse.set_size(static_cast<arma::uword>(k));
-    v_reuse.set_size(static_cast<arma::uword>(k));
   }
   // Fixed tip vectors repeat throughout a trait. Transform each distinct state
   // once with the SAME matrix-vector multiplication; branch exponentials and
@@ -739,16 +1424,8 @@ double ace_discrete_pruning_internal(const Rcpp::IntegerMatrix& edge,
 #endif
     ws.batch_begin = begin; ws.batch_end = end;
   };
-  auto transition = [&](const int child, const int edge_row, arma::vec& out) {
+  const auto spectral_reuse = [&](const int child, const int edge_row, arma::vec& out) {
     const double length = edge_length(edge_row);
-    if (analytic_er) {
-      ace_er_transition_message(child,edge_row,k,par[0],length,ws,out);
-      return;
-    }
-    if (stable) {
-      out = ace_stable_transition(Q,length)*liks.row(child).t();
-      return;
-    }
     int column = 0;
     const arma::cx_mat* cached = NULL;
     if (child < n_tip) {
@@ -779,44 +1456,37 @@ double ace_discrete_pruning_internal(const Rcpp::IntegerMatrix& edge,
                                   length,transition_workspace,out,cached,column,
                                   exponents,exp_column,eigen_exponents,edge_row);
   };
-  for (int e = 0; e < n_edge; e += 2) {
-    const int e_right = e + 1;
-    const int anc = edge(e, 0) - 1;
-    const int des_left = edge(e, 1) - 1;
-    const int des_right = edge(e_right, 1) - 1;
-
-    if (anc < n_tip || anc >= n_total ||
-        des_left < 0 || des_left >= n_total ||
-        des_right < 0 || des_right >= n_total) {
-      Rcpp::stop("edge contains node numbers outside the expected range.");
-    }
-
-    double comp = 0.0;
-    if (reuse_buffers || analytic_er || stable) {
+  const auto spectral_temporary = [&](const int child, const int edge_row, arma::vec& out) {
+    out = ace_transition_multiply(lambda, gamma, inv_gamma, liks.row(child).t(), edge_length(edge_row));
+  };
+  const auto recovered_transition = [&](const int child, const int edge_row, arma::vec& out) {
+    const double length = edge_length(edge_row);
+    if (analytic_er) ace_er_transition_message(child, edge_row, k, par[0], length, ws, out);
+    else if (stable || length < short_length || length > long_length)
+      out = transition_matrix(length) * liks.row(child).t();
+    else if (reuse_buffers) spectral_reuse(child, edge_row, out);
+    else spectral_temporary(child, edge_row, out);
+  };
+  const auto prune = [&](const auto& transition) {
+    v_left_reuse.set_size(k);
+    v_right_reuse.set_size(k);
+    v_reuse.set_size(k);
+    for (int e = 0; e < n_edge; e += 2) {
+      const int e_right = e + 1, anc = edge(e, 0) - 1;
+      const int des_left = edge(e, 1) - 1, des_right = edge(e_right, 1) - 1;
       transition(des_left, e, v_left_reuse);
       transition(des_right, e_right, v_right_reuse);
       v_reuse = v_left_reuse % v_right_reuse;
-      comp = arma::accu(v_reuse);
-      if (!std::isfinite(comp) || comp <= 0.0) {
-        return std::numeric_limits<double>::infinity();
-      }
+      const double comp = arma::accu(v_reuse);
+      if (!std::isfinite(comp) || comp <= minimum_scale) return false;
       liks.row(anc) = (v_reuse / comp).t();
-    } else {
-      const arma::vec v_left = ace_transition_multiply(
-        lambda, gamma, inv_gamma, liks.row(des_left).t(), edge_length(e)
-      );
-      const arma::vec v_right = ace_transition_multiply(
-        lambda, gamma, inv_gamma, liks.row(des_right).t(), edge_length(e_right)
-      );
-      const arma::vec v = v_left % v_right;
-      comp = arma::accu(v);
-      if (!std::isfinite(comp) || comp <= 0.0) {
-        return std::numeric_limits<double>::infinity();
-      }
-      liks.row(anc) = (v / comp).t();
+      log_comp += std::log(comp);
     }
-    log_comp += std::log(comp);
-  }
+    return true;
+  };
+  const bool pruned = stable || analytic_er || extreme_edges ? prune(recovered_transition) :
+    reuse_buffers ? prune(spectral_reuse) : prune(spectral_temporary);
+  if (!pruned) return recover_numerical_failure();
 
   if (out_liks != NULL) {
     arma::mat lik_anc = liks.rows(n_tip, n_total - 1);
@@ -890,21 +1560,17 @@ double ace_discrete_pruning_internal(const Rcpp::IntegerMatrix& edge,
         const int des_left = edge(e, 1) - n_tip - 1;
         if (des_left >= 0) {
           normalize_to(des_left, step);
-          const arma::mat P = stable ? ace_stable_transition(Q,edge_length(e)) :
-            analytic_er ? ace_er_transition_matrix(k,par[0],edge_length(e)) :
-            ace_transition_matrix(lambda, gamma, inv_gamma, edge_length(e));
+          const arma::mat P = transition_matrix(edge_length(e));
           if (!propagate(anc, des_left, P))
-            return std::numeric_limits<double>::infinity();
+            return recover_numerical_failure();
         }
 
         const int des_right = edge(e_right, 1) - n_tip - 1;
         if (des_right >= 0) {
           normalize_to(des_right, step);
-          const arma::mat P = stable ? ace_stable_transition(Q,edge_length(e_right)) :
-            analytic_er ? ace_er_transition_matrix(k,par[0],edge_length(e_right)) :
-            ace_transition_matrix(lambda, gamma, inv_gamma, edge_length(e_right));
+          const arma::mat P = transition_matrix(edge_length(e_right));
           if (!propagate(anc, des_right, P))
-            return std::numeric_limits<double>::infinity();
+            return recover_numerical_failure();
         }
 
         ++step;
@@ -924,7 +1590,7 @@ double ace_discrete_pruning_internal(const Rcpp::IntegerMatrix& edge,
       if (invalid) {
         if (!stable && !analytic_er) return ace_discrete_pruning_internal(edge,edge_length,
           tip_state,rate_index,par,out_liks,marginal,reuse_buffers,&ws,true,recovery_guard);
-        return std::numeric_limits<double>::infinity();
+        return recover_numerical_failure();
       }
       if (outside) {
         out_liks->row(i)=arma::clamp(out_liks->row(i),0.0,1.0);
@@ -1075,21 +1741,68 @@ double delta_mh_update(const double value, const double other,
   const double proposed_value = std::lgamma(candidate);
   const double proposed = n * (proposed_sum - proposed_value) - candidate * penalty;
   const double log_ratio = proposed - current + log_candidate - log_value;
+  bool accept = false;
   if (std::isfinite(log_ratio)) {
-    if (log_ratio >= 0.0 || std::log(delta_unif_open()) < log_ratio) {
-      gamma_value = proposed_value;
-      gamma_sum = proposed_sum;
-      // Cache log(exp(log_candidate)), not the proposal's log_candidate:
-      // round-tripping exactly preserves the next proposal argument.
-      log_value = std::log(candidate);
-      return candidate;
-    }
-    return value;
+    accept = log_ratio >= 0.0 || std::log(delta_unif_open()) < log_ratio;
+  } else if (std::isfinite(proposed_sum) && std::isfinite(proposed_value) &&
+      std::isfinite(gamma_sum) && std::isfinite(gamma_value)) {
+    // The separate log scores can overflow even when their difference
+    // gives an unambiguous acceptance decision. Cancel before multiplying
+    // and use a common scale for the MH ratio and the acceptance threshold.
+    const long double scale = std::max({1.0, penalty, std::abs(proposed_sum),
+      std::abs(proposed_value), std::abs(gamma_sum), std::abs(gamma_value)});
+    const long double gamma_change = (static_cast<long double>(proposed_sum) - gamma_sum) / scale -
+      (static_cast<long double>(proposed_value) - gamma_value) / scale;
+    const long double scaled_ratio = n * gamma_change -
+      (static_cast<long double>(candidate) - value) * (penalty / scale) +
+      (static_cast<long double>(log_candidate) - log_value) / scale;
+    accept = !std::isnan(scaled_ratio) &&
+      (scaled_ratio >= 0 || std::log(delta_unif_open()) / scale < scaled_ratio);
   }
-  return value;
+  if (!accept) return value;
+  gamma_value = proposed_value;
+  gamma_sum = proposed_sum;
+  // Cache log(exp(log_candidate)) so the next proposal receives the
+  // original argument obtained by taking the log of the accepted value.
+  log_value = std::log(candidate);
+  return candidate;
 }
 
-arma::vec delta_chain_sums(double alpha,
+struct DeltaSavedSum {
+  double total = 0.0;
+  bool scaled = false;
+
+  void add(double numerator, double denominator, double n_saved) {
+    if (!scaled) {
+      const double next = total + numerator / denominator;
+      if (std::isfinite(next)) {
+        total = next;
+        return;
+      }
+      total /= n_saved;
+      scaled = true;
+    }
+    // Divide before forming the ratio: even one draw can overflow although
+    // its contribution to the mean is finite.
+    total += (numerator / n_saved) / denominator;
+  }
+
+  double mean_with(const DeltaSavedSum& other, double n_saved) const {
+    if (!scaled && !other.scaled) {
+      const double sum = total + other.total;
+      if (std::isfinite(sum)) return sum / n_saved;
+    }
+    return (scaled ? total : total / n_saved) +
+      (other.scaled ? other.total : other.total / n_saved);
+  }
+};
+
+struct DeltaChainSums {
+  DeltaSavedSum alpha, beta, ratio;
+  int saved = 0;
+};
+
+DeltaChainSums delta_chain_sums(double alpha,
                            double beta,
                            const arma::vec& x,
                            const double lambda0,
@@ -1097,14 +1810,12 @@ arma::vec delta_chain_sums(double alpha,
                            const int sim,
                            const int thin,
                            const int burn,
+                           const double total_saved,
                            const double sum_log_x,
                            const double sum_log_1_minus_x,
-                           arma::vec* alpha_trace = nullptr,
-                           arma::vec* beta_trace = nullptr) {
-  double alpha_sum = 0.0;
-  double beta_sum = 0.0;
-  double ratio_sum = 0.0;
-  double saved = 0.0;
+                           double* alpha_trace,
+                           double* beta_trace) {
+  DeltaChainSums sums;
   double gamma_alpha = std::lgamma(alpha), gamma_beta = std::lgamma(beta);
   double gamma_sum = std::lgamma(alpha + beta);
   double log_alpha = std::log(alpha), log_beta = std::log(beta);
@@ -1114,6 +1825,7 @@ arma::vec delta_chain_sums(double alpha,
   int until_save = burn;
 
   for (int iter = 0; iter < sim; ++iter) {
+    if ((iter & 16383) == 0) Rcpp::checkUserInterrupt();
     alpha = delta_mh_update(
       alpha, beta, gamma_alpha, gamma_sum, log_alpha, n, alpha_penalty, proposal_sd, true
     );
@@ -1125,43 +1837,54 @@ arma::vec delta_chain_sums(double alpha,
     // every sampler step without changing the saved floating-point sums.
     if (--until_save == 0) {
       until_save = thin;
-      if (alpha_trace != nullptr && beta_trace != nullptr) {
-        const arma::uword trace_index = static_cast<arma::uword>(saved);
-        if (trace_index < alpha_trace->n_elem &&
-            trace_index < beta_trace->n_elem) {
-          (*alpha_trace)(trace_index) = alpha;
-          (*beta_trace)(trace_index) = beta;
-        }
+      if (alpha_trace != nullptr) {
+        const std::size_t trace_index = static_cast<std::size_t>(sums.saved);
+        alpha_trace[trace_index] = alpha;
+        beta_trace[trace_index] = beta;
       }
-      alpha_sum += alpha;
-      beta_sum += beta;
-      ratio_sum += beta / alpha;
-      saved += 1.0;
+      sums.alpha.add(alpha, 1.0, total_saved);
+      sums.beta.add(beta, 1.0, total_saved);
+      sums.ratio.add(beta, alpha, total_saved);
+      ++sums.saved;
     }
   }
 
-  return arma::vec({alpha_sum, beta_sum, saved, ratio_sum});
+  return sums;
 }
 
-bool phylo_d_has_polytomy(const Rcpp::IntegerMatrix& edge,
-                          const int n_tip) {
-  int max_node = n_tip;
-  const int n_edge = edge.nrow();
-  for (int i = 0; i < n_edge; ++i) {
-    max_node = std::max(max_node, edge(i, 0));
+PruningLayout pruning_layout(const Rcpp::IntegerMatrix& edge, const int n_tip) {
+  const int n_edge = edge.nrow(), limit = std::numeric_limits<int>::max();
+  if (n_edge >= limit - 1) {
+    Rcpp::stop("tree has too many nodes for an integer representation.");
   }
-
-  std::vector<int> child_count(max_node + 1, 0);
-  for (int i = 0; i < n_edge; ++i) {
-    const int parent = edge(i, 0);
-    if (parent >= 0 && parent <= max_node) {
-      ++child_count[parent];
-      if (child_count[parent] > 2) {
-        return true;
-      }
+  const int n_total = n_edge + 1;
+  if (n_total <= n_tip) Rcpp::stop("edge must contain internal nodes.");
+  std::vector<unsigned char> used(n_total + 1), visited(n_total + 1);
+  bool polytomy = false;
+  int root = 0;
+  for (int row = 0; row < n_edge;) {
+    const int parent = edge(row, 0), begin = row;
+    if (parent == limit) Rcpp::stop("tree has too many nodes for an integer representation.");
+    if (parent <= n_tip || parent > n_total || visited[parent]) {
+      Rcpp::stop("invalid edge parent or pruning group.");
     }
+    do {
+      const int child = edge(row, 1);
+      if (child == limit) Rcpp::stop("tree has too many nodes for an integer representation.");
+      if (child < 1 || child > n_total || used[child]) {
+        Rcpp::stop("edge must contain each non-root node as a child exactly once.");
+      }
+      if (child > n_tip && !visited[child]) {
+        Rcpp::stop("tree edges must be in pruning order.");
+      }
+      used[child] = 1;
+      ++row;
+    } while (row < n_edge && edge(row, 0) == parent);
+    visited[parent] = 1;
+    polytomy = polytomy || row - begin > 2;
+    root = parent;
   }
-  return false;
+  return {n_total, root, polytomy};
 }
 
 arma::vec phylo_d_sum_binary_batch(const arma::mat& states,
@@ -1171,7 +1894,8 @@ arma::vec phylo_d_sum_binary_batch(const arma::mat& states,
                                    const int n_threads) {
   const fastphylosig::DContrasts contrasts =
     fastphylosig::DContrasts::from_edges(edge, edge_length.memptr(), n_tip);
-  return arma::vec(contrasts.batch(states.memptr(), states.n_cols, n_threads));
+  std::vector<double> work;
+  return arma::vec(contrasts.batch(states.memptr(), states.n_cols, n_threads, work));
 }
 
 } // namespace
@@ -1436,17 +2160,20 @@ arma::vec phylo_d_sums_cpp(const arma::mat& states,
                            const Rcpp::IntegerMatrix& edge,
                            const arma::vec& edge_length,
                            const int n_tip,
-                           const int n_threads = 1) {
+                           const int n_threads = 1,
+                           const bool legacy_polytomy = true) {
   const int n_edge = edge.nrow();
   const int n_col = static_cast<int>(states.n_cols);
-  if (states.n_rows != static_cast<arma::uword>(n_tip)) {
+  if (n_tip < 1 || states.n_rows != static_cast<arma::uword>(n_tip)) {
     Rcpp::stop("states must have one row per tip.");
   }
   if (edge.ncol() != 2 || edge_length.n_elem != static_cast<arma::uword>(n_edge)) {
     Rcpp::stop("edge must be a two-column matrix matching edge_length.");
   }
 
-  if (!phylo_d_has_polytomy(edge, n_tip)) {
+  const auto layout = pruning_layout(edge, n_tip);
+  if (n_col == 0) return arma::vec();
+  if (!layout.polytomy) {
     // A single traversal shares topology and adjusted branch lengths across
     // all simulation columns.  The arithmetic order remains column-wise.
     return phylo_d_sum_binary_batch(
@@ -1454,17 +2181,15 @@ arma::vec phylo_d_sums_cpp(const arma::mat& states,
     );
   }
 
-  int max_node = n_tip;
-  for (int i = 0; i < n_edge; ++i) {
-    max_node = std::max(max_node, edge(i, 0));
-    max_node = std::max(max_node, edge(i, 1));
-  }
-  const int root = n_tip + 1;
+  const int root = layout.root, max_node = layout.n_total;
 
-  arma::mat node_value(max_node, n_col, arma::fill::zeros);
-  node_value.rows(0, n_tip - 1) = states;
+  arma::mat node_value(max_node - n_tip, n_col, arma::fill::none);
+  const auto child_value = [&](int node) {
+    return node <= n_tip ? states.row(node - 1) : node_value.row(node - n_tip - 1);
+  };
   arma::vec sums(n_col, arma::fill::zeros);
   arma::vec edge_len = edge_length;
+  fastphylosig::normalize_d_lengths(edge_len.memptr(), edge_len.n_elem);
 
   std::vector<int> child_to_edge(max_node + 1, -1);
   for (int i = 0; i < n_edge; ++i) {
@@ -1485,7 +2210,7 @@ arma::vec phylo_d_sums_cpp(const arma::mat& states,
     const int n_child = static_cast<int>(children.size());
     if (n_child < 2) {
       if (n_child == 1) {
-        node_value.row(parent - 1) = node_value.row(children[0] - 1);
+        node_value.row(parent - n_tip - 1) = child_value(children[0]);
       }
       continue;
     }
@@ -1498,18 +2223,39 @@ arma::vec phylo_d_sums_cpp(const arma::mat& states,
       const double inv0 = 1.0 / bl[0];
       const double inv1 = 1.0 / bl[1];
       const double denom = inv0 + inv1;
-      curr_nv = (node_value.row(children[0] - 1) * inv0 +
-                 node_value.row(children[1] - 1) * inv1) / denom;
+      if (std::isfinite(denom)) {
+        curr_nv = (child_value(children[0]) * inv0 + child_value(children[1]) * inv1) / denom;
+      } else {
+        const double scale = std::max(bl[0], bl[1]);
+        const double a = bl[0] / scale, b = bl[1] / scale;
+        curr_nv = (child_value(children[0]) * b + child_value(children[1]) * a) / (a + b);
+      }
       curr_contr =
-        arma::abs(node_value.row(children[0] - 1) - curr_nv) +
-        arma::abs(node_value.row(children[1] - 1) - curr_nv);
-      curr_bl_adj = (bl[0] * bl[1]) / (bl[0] + bl[1]);
+        arma::abs(child_value(children[0]) - curr_nv) +
+        arma::abs(child_value(children[1]) - curr_nv);
+      curr_bl_adj = fastphylosig::d_harmonic_variance(bl[0], bl[1]);
+    } else if (!legacy_polytomy ||
+               *std::min_element(bl.begin(), bl.end()) <
+                 n_child * std::numeric_limits<double>::min()) {
+      // Inverse-variance mean, independent of which simulation was first.
+      // The smallest branch scales the weights to [0, 1].
+      const double scale = *std::min_element(bl.begin(), bl.end());
+      double total = 0;
+      for (int i = 0; i < n_child; ++i) {
+        const double weight = scale / bl[i];
+        curr_nv += child_value(children[i]) * weight;
+        total += weight;
+      }
+      curr_nv /= total;
+      for (int i = 0; i < n_child; ++i)
+        curr_contr += arma::abs(child_value(children[i]) - curr_nv);
+      curr_bl_adj = scale / total;
     } else {
       const int ref_col = (n_col > 1) ? 1 : 0; // caper uses ref.var = "V1".
       std::vector<double> rv(n_child);
       double mean_rv = 0.0;
       for (int i = 0; i < n_child; ++i) {
-        rv[i] = node_value(children[i] - 1, ref_col);
+        rv[i] = child_value(children[i])[ref_col];
         mean_rv += rv[i];
       }
       mean_rv /= static_cast<double>(n_child);
@@ -1539,10 +2285,10 @@ arma::vec phylo_d_sums_cpp(const arma::mat& states,
       for (int i = 0; i < n_child; ++i) {
         const double inv = 1.0 / bl[i];
         if (group[i]) {
-          sum1 += node_value.row(children[i] - 1) * inv;
+          sum1 += child_value(children[i]) * inv;
           w1 += inv;
         } else {
-          sum0 += node_value.row(children[i] - 1) * inv;
+          sum0 += child_value(children[i]) * inv;
           w0 += inv;
         }
       }
@@ -1554,12 +2300,12 @@ arma::vec phylo_d_sums_cpp(const arma::mat& states,
       const arma::rowvec sub1 = sum1 / w1;
       curr_nv = (sub0 * w0 + sub1 * w1) / (w0 + w1);
       for (int i = 0; i < n_child; ++i) {
-        curr_contr += arma::abs(node_value.row(children[i] - 1) - curr_nv);
+        curr_contr += arma::abs(child_value(children[i]) - curr_nv);
       }
       curr_bl_adj = 1.0 / (w0 + w1);
     }
 
-    node_value.row(parent - 1) = curr_nv;
+    node_value.row(parent - n_tip - 1) = curr_nv;
     sums += curr_contr.t();
 
     if (parent != root) {
@@ -1580,7 +2326,7 @@ Rcpp::IntegerMatrix brownian_threshold_cpp(const arma::mat& samples,
   const int p = static_cast<int>(samples.n_cols);
   Rcpp::IntegerMatrix out(n, p);
 
-  if (prop_state1 < 0.0 || prop_state1 > 1.0) {
+  if (!std::isfinite(prop_state1) || prop_state1 < 0.0 || prop_state1 > 1.0) {
     Rcpp::stop("prop_state1 must be in [0, 1].");
   }
 
@@ -1615,84 +2361,45 @@ Rcpp::IntegerMatrix brownian_tree_threshold_cpp(
   if (n_tip < 1 || nsim < 1) {
     Rcpp::stop("n_tip and nsim must be positive.");
   }
-  if (prop_state1 < 0.0 || prop_state1 > 1.0) {
+  if (!std::isfinite(prop_state1) || prop_state1 < 0.0 || prop_state1 > 1.0) {
     Rcpp::stop("prop_state1 must be in [0, 1].");
   }
 
-  int max_node = n_tip;
-  for (int i = 0; i < n_edge; ++i) {
-    max_node = std::max(max_node, edge(i, 0));
-    max_node = std::max(max_node, edge(i, 1));
-    if (edge_length(i) < 0.0 || !std::isfinite(edge_length(i))) {
-      Rcpp::stop("edge_length must be finite and non-negative.");
-    }
-  }
-
-  std::vector< std::vector<int> > children(max_node + 1);
-  std::vector< std::vector<double> > branch_lengths(max_node + 1);
-  std::vector<int> is_child(max_node + 1, 0);
-  for (int i = 0; i < n_edge; ++i) {
-    const int parent = edge(i, 0);
-    const int child = edge(i, 1);
-    if (parent < 1 || child < 1 || parent > max_node || child > max_node) {
-      Rcpp::stop("edge contains node numbers outside the expected range.");
-    }
-    children[parent].push_back(child);
-    branch_lengths[parent].push_back(edge_length(i));
-    is_child[child] = 1;
-  }
-
-  int root = n_tip + 1;
-  if (root > max_node || children[root].empty() || is_child[root]) {
-    root = -1;
-    for (int node = n_tip + 1; node <= max_node; ++node) {
-      if (!children[node].empty() && !is_child[node]) {
-        root = node;
-        break;
-      }
-    }
-  }
-  if (root < 1) {
-    Rcpp::stop("Could not identify the root node.");
+  const Rcpp::NumericVector lengths(edge_length.begin(), edge_length.end());
+  const Rcpp::List tree = compile_tree_cpp(edge, lengths, Rcpp::IntegerVector::create(n_tip));
+  const int max_node = Rcpp::as<int>(tree["n_total"]), root = Rcpp::as<int>(tree["root"]);
+  const Rcpp::IntegerVector child_ptr = tree["child_ptr"], children = tree["children"];
+  const Rcpp::NumericVector branches = tree["branch_length_by_node"];
+  std::vector<double> branch_sd(max_node + 1);
+  bool positive_branches = true;
+  for (int child : children) {
+    const double length = branches[child - 1];
+    positive_branches = positive_branches && length > 0.0;
+    branch_sd[child] = std::sqrt(length);
   }
 
   Rcpp::IntegerMatrix out(n_tip, nsim);
-  std::vector<double> node_value(max_node + 1, 0.0);
-  std::vector<double> tip_values(n_tip);
-  std::vector<double> sorted_values(n_tip);
+  fastphylosig::DBrownianRanks ranks(n_tip, max_node + 1, 1);
   std::vector<int> stack;
   stack.reserve(max_node);
 
   for (int sim = 0; sim < nsim; ++sim) {
-    std::fill(node_value.begin(), node_value.end(), 0.0);
-    stack.clear();
+    if ((sim & 31) == 0) Rcpp::checkUserInterrupt();
+    ranks.reset(root);
     stack.push_back(root);
 
     while (!stack.empty()) {
       const int parent = stack.back();
       stack.pop_back();
-      for (std::size_t k = 0; k < children[parent].size(); ++k) {
-        const int child = children[parent][k];
-        const double bl = branch_lengths[parent][k];
-        node_value[child] =
-          node_value[parent] + std::sqrt(bl) * R::rnorm(0.0, 1.0);
-        if (!children[child].empty()) {
-          stack.push_back(child);
-        }
+      for (int k = child_ptr[parent - 1] - 1; k < child_ptr[parent] - 1; ++k) {
+        const int child = children[k];
+        ranks.advance(child, parent, branch_sd[child] * R::rnorm(0.0, 1.0));
+        if (child > n_tip) stack.push_back(child);
       }
     }
 
-    for (int tip = 0; tip < n_tip; ++tip) {
-      tip_values[tip] = node_value[tip + 1];
-      sorted_values[tip] = tip_values[tip];
-    }
-    std::sort(sorted_values.begin(), sorted_values.end());
-    const double threshold =
-      fastphylosig::quantile_type7_sorted(sorted_values, prop_state1);
-
-    for (int tip = 0; tip < n_tip; ++tip) {
-      out(tip, sim) = tip_values[tip] < threshold ? 1 : 0;
-    }
+    ranks.threshold(prop_state1, positive_branches,
+                    INTEGER(out) + static_cast<R_xlen_t>(sim) * n_tip);
   }
 
   return out;
@@ -1704,11 +2411,13 @@ namespace {
 struct HeterogeneityMkWorkspace {
   int nt, nn, k, root;
   std::vector<int> pre, parent, state, transition;
+  std::vector<double> transition_lengths;
   arma::cube cumulative;
   HeterogeneityMkWorkspace(const Rcpp::List& core,
       const Rcpp::IntegerMatrix& index, const arma::vec& rates) {
     nt = Rcpp::as<int>(core["n_tip"]); nn = Rcpp::as<int>(core["n_total"]);
-    k = index.nrow(); root = Rcpp::as<int>(core["root"]) - 1;
+    k = index.nrow();
+    const int root_id = Rcpp::as<int>(core["root"]);
     pre = Rcpp::as<std::vector<int>>(core["preorder"]);
     parent = Rcpp::as<std::vector<int>>(core["parent"]);
     const Rcpp::NumericVector branch = core["branch_length_by_node"];
@@ -1717,9 +2426,10 @@ struct HeterogeneityMkWorkspace {
       if (index(i,j)!=(i==j ? 0 : 1)) independent_er=false;
     if (nt < 2 || nn <= nt || k < 2 || index.ncol() != k ||
         pre.size() != static_cast<size_t>(nn) || parent.size() != pre.size() ||
-        branch.size() != nn || root < 0 || root >= nn || pre[0] != root + 1 ||
-        parent[root] != 0 || (!rates.is_finite() && !independent_er) || arma::any(rates < 0))
+        branch.size() != nn || root_id <= nt || root_id > nn || pre[0] != root_id ||
+        parent[root_id - 1] != 0 || (!rates.is_finite() && !independent_er) || arma::any(rates < 0))
       Rcpp::stop("invalid common Mk simulation workspace");
+    root = root_id - 1;
     // Equal branch lengths have exactly the same transition matrix for a
     // fixed Q. Pool them without rounding lengths or changing probabilities.
     // Sorting integer node IDs avoids one hash-node allocation per branch.
@@ -1729,12 +2439,13 @@ struct HeterogeneityMkWorkspace {
       std::vector<bool> seen(nn, false);
       for (int pos = 0; pos < nn; ++pos) {
         if ((pos & 1023) == 0) Rcpp::checkUserInterrupt();
-        const int node = pre[pos] - 1;
-        if (node < 0 || node >= nn || seen[node]) Rcpp::stop("invalid Mk preorder");
+        const int id = pre[pos];
+        if (id < 1 || id > nn || seen[id - 1]) Rcpp::stop("invalid Mk preorder");
+        const int node = id - 1;
         seen[node] = true;
         if (!pos) continue;
-        const int p = parent[node] - 1;
-        if (p < 0 || p >= nn || p == node || !seen[p] ||
+        const int p = parent[node];
+        if (p <= nt || p > nn || p == id || !seen[p - 1] ||
             !std::isfinite(branch[node]) || branch[node] < 0)
           Rcpp::stop("invalid Mk branch/parent");
         unique.push_back(node);
@@ -1755,21 +2466,43 @@ struct HeterogeneityMkWorkspace {
     arma::mat Q;
     if (!independent_er) Q = ace_build_q(index, rates);
     arma::cx_vec lambda; arma::cx_mat gamma, inverse;
+    const bool ard3 = k == 3 && rates.n_elem == 6;
+    const bool er = rates.n_elem == 1 && ace_is_er(index);
+    const auto exposure_guard = !ard3 && rates.n_elem > 1 ?
+      ace_generic_exposure(Q, rates) : AceGenericExposure{};
+    const double largest_exit = ard3 ? ace_largest_exit3(Q) : 0;
+    const double short_length = ard3 ? ace_short_branch_limit(largest_exit, rates.min()) :
+      exposure_guard.short_length;
+    const double communication_threshold = ace_weak_communication_ratio * largest_exit;
+    const bool weak_communication = ard3 && rates.min() < communication_threshold &&
+      ace_communication(Q, communication_threshold).weak;
+    const bool weak = exposure_guard.weak || weak_communication || (ard3 &&
+      (ace_near_absorbing_generator(Q) || ace_weak_incoming_state3(Q, largest_exit)));
     bool eigen = false;
-    if (!independent_er) try { eigen = ace_eigen_decomp(Q, lambda, gamma, inverse); } catch (...) { eigen = false; }
+    if (!independent_er && !weak) try {
+      eigen = ace_eigen_decomp(Q, lambda, gamma, inverse);
+      if (eigen) eigen = ace_stable_eigensystem(gamma, inverse);
+    } catch (const std::runtime_error&) { eigen = false; }
     cumulative.set_size(k, k, unique.size());
+    transition_lengths.resize(unique.size());
+    AceUniformization uniformization(Q);
     for (size_t slice = 0; slice < unique.size(); ++slice) {
       if ((slice & 1023) == 0) Rcpp::checkUserInterrupt();
-      const int node = unique[slice];
+      const double length = branch[unique[slice]];
+      transition_lengths[slice] = length;
       arma::mat P;
-      if (independent_er) {
-        if (branch[node]==0) P.eye(k,k);
-        else { P.ones(k,k); P/=k; }
-      } else P = eigen ? ace_transition_matrix(lambda, gamma, inverse, branch[node]) :
-        arma::expmat(Q * branch[node]);
-      // A defective/ill-conditioned eigensystem can produce a bad transition.
-      if (!ace_valid_transition(P))
-        P = arma::expmat(Q * branch[node]);
+      if (length == 0) P.eye(k, k);
+      else if (independent_er) { P.ones(k, k); P /= k; }
+      else if (er && rates[0] * length < ace_short_direct_exposure)
+        P = ace_er_transition_matrix(k, rates[0], length);
+      else {
+        const bool extreme = length < short_length || length > exposure_guard.long_length ||
+          (ard3 && largest_exit * length > ace_long_exposure);
+        if (extreme || exposure_guard.weak || weak_communication) uniformization.transition(length, P);
+        else if (eigen) P = ace_transition_matrix(lambda, gamma, inverse, length);
+        if (P.is_empty() || !ace_valid_transition(P))
+          P = ace_stable_transition(Q, length, uniformization);
+      }
       if (!ace_valid_transition(P))
         Rcpp::stop("common Mk transition probabilities are numerically invalid");
       for (int i = 0; i < k; ++i) {
@@ -1785,30 +2518,38 @@ struct HeterogeneityMkWorkspace {
     state.resize(nn);
   }
 };
+
+SEXP mk_workspace_tag() {
+  static const SEXP tag = Rf_install("fastphylosig_mk_workspace");
+  return tag;
+}
+
+Rcpp::XPtr<HeterogeneityMkWorkspace> mk_workspace_pointer(SEXP pointer) {
+  if (TYPEOF(pointer) != EXTPTRSXP || R_ExternalPtrTag(pointer) != mk_workspace_tag())
+    Rcpp::stop("invalid common Mk workspace");
+  return Rcpp::XPtr<HeterogeneityMkWorkspace>(pointer);
+}
 }
 
 // [[Rcpp::export(rng = false)]]
 SEXP heterogeneity_mk_prepare_cpp(const Rcpp::List& core,
     const Rcpp::IntegerMatrix& rate_index, const arma::vec& rates) {
-  Rcpp::XPtr<HeterogeneityMkWorkspace> pointer(new HeterogeneityMkWorkspace(core, rate_index, rates), true);
+  Rcpp::XPtr<HeterogeneityMkWorkspace> pointer(
+    new HeterogeneityMkWorkspace(core, rate_index, rates), true, mk_workspace_tag());
   pointer.attr("class") = "fastphylosig_mk_workspace";
   return pointer;
 }
 
 // [[Rcpp::export(rng = false)]]
 void heterogeneity_mk_release_cpp(SEXP workspace) {
-  if (TYPEOF(workspace) != EXTPTRSXP || !Rf_inherits(workspace,"fastphylosig_mk_workspace"))
-    Rcpp::stop("invalid common Mk workspace");
-  Rcpp::XPtr<HeterogeneityMkWorkspace> ptr(workspace);
-  ptr.release();
+  mk_workspace_pointer(workspace).release();
 }
 
 // [[Rcpp::export]]
 Rcpp::IntegerMatrix heterogeneity_mk_simulate_cpp(SEXP workspace, const int nsim) {
-  if (TYPEOF(workspace) != EXTPTRSXP || !Rf_inherits(workspace, "fastphylosig_mk_workspace") ||
-      R_ExternalPtrAddr(workspace) == nullptr || nsim < 1)
+  auto ptr = mk_workspace_pointer(workspace);
+  if (ptr.get() == nullptr || nsim < 1)
     Rcpp::stop("invalid common Mk simulation request");
-  Rcpp::XPtr<HeterogeneityMkWorkspace> ptr(workspace);
   HeterogeneityMkWorkspace& w = *ptr;
   if (static_cast<double>(w.nt)*nsim > std::numeric_limits<int>::max())
     Rcpp::stop("common Mk simulation output is too large");
@@ -1834,9 +2575,7 @@ Rcpp::IntegerMatrix heterogeneity_mk_simulate_cpp(SEXP workspace, const int nsim
 // [[Rcpp::export(rng = false)]]
 Rcpp::NumericMatrix heterogeneity_mk_loglik_bounds_cpp(SEXP workspace,
     const Rcpp::List& core, const Rcpp::IntegerMatrix& states) {
-  if(TYPEOF(workspace)!=EXTPTRSXP || !Rf_inherits(workspace,"fastphylosig_mk_workspace"))
-    Rcpp::stop("invalid common Mk workspace");
-  Rcpp::XPtr<HeterogeneityMkWorkspace> w(workspace);
+  auto w = mk_workspace_pointer(workspace);
   if(!w.get())Rcpp::stop("released common Mk workspace");
   hetero_bounds::Tree tree(core,w->k);
   if(tree.nt!=w->nt || tree.nn!=w->nn || tree.root!=w->root ||
@@ -1845,8 +2584,11 @@ Rcpp::NumericMatrix heterogeneity_mk_loglik_bounds_cpp(SEXP workspace,
   std::vector<std::vector<hetero_bounds::I>> p(tree.lengths.size());
   for(int node:tree.pre) {
     --node;if(node==tree.root)continue;
-    auto& slice=p[tree.length_id[node]];if(!slice.empty())continue;
-    slice.resize(tree.k*tree.k);const int source=w->transition[node];
+    const int id = tree.length_id[node], source = w->transition[node];
+    if (tree.lengths[id] != w->transition_lengths[source])
+      Rcpp::stop("proposal workspace and tree branch lengths do not match");
+    auto& slice=p[id];if(!slice.empty())continue;
+    slice.resize(tree.k*tree.k);
     for(int i=0;i<tree.k;++i) {
       double previous=0;
       for(int j=0;j<tree.k;++j) {
@@ -1868,14 +2610,15 @@ SEXP fast_ace_fit_prepare_cpp(const Rcpp::IntegerMatrix& edge,
                               const Rcpp::IntegerMatrix& rate_index,
                               const int n_threads = 0) {
   if (n_threads < 0) Rcpp::stop("n_threads must be non-negative (0 selects automatic threads).");
+  ace_validate_pruning(edge, edge_length, tip_state, rate_index);
   return Rcpp::XPtr<AceFitWorkspace>(new AceFitWorkspace(
-    edge,edge_length,tip_state,rate_index,n_threads),true);
+    edge,edge_length,tip_state,rate_index,n_threads),true,ace_fit_tag());
 }
 
 // [[Rcpp::export(rng = false)]]
 double fast_ace_fit_deviance_cpp(SEXP prepared, const arma::vec& par,
                                const bool recovery_guard = false) {
-  Rcpp::XPtr<AceFitWorkspace> ws(prepared);
+  auto ws = ace_fit_pointer(prepared);
   if (ws.get() == NULL) Rcpp::stop("ACE fit workspace has been released.");
   if (arma::any(par < 0.0) || !par.is_finite()) return 1e50;
   const double dev = ace_discrete_pruning_internal(
@@ -1886,7 +2629,7 @@ double fast_ace_fit_deviance_cpp(SEXP prepared, const arma::vec& par,
 
 // [[Rcpp::export(rng = false)]]
 double fast_ace_er_deviance_cpp(SEXP prepared, double rate) {
-  Rcpp::XPtr<AceFitWorkspace> w(prepared);
+  auto w = ace_fit_pointer(prepared);
   if (w.get()==NULL) Rcpp::stop("ACE fit workspace has been released.");
   ace_er_reference_check(*w);
   return ace_er_reference_deviance(*w,rate);
@@ -1895,7 +2638,7 @@ double fast_ace_er_deviance_cpp(SEXP prepared, double rate) {
 // Explicit experimental common-Q fit, never used for observed Delta or ACE.
 // [[Rcpp::export(rng = false)]]
 Rcpp::List fast_ace_er_reference_cpp(SEXP prepared) {
-  Rcpp::XPtr<AceFitWorkspace> w(prepared);
+  auto w = ace_fit_pointer(prepared);
   if (w.get()==NULL) Rcpp::stop("ACE fit workspace has been released.");
   ace_er_reference_check(*w);
   const double eps=std::numeric_limits<double>::epsilon(), k=w->rate_index.nrow();
@@ -1945,7 +2688,7 @@ Rcpp::List fast_ace_er_reference_cpp(SEXP prepared) {
 // topology/rate mapping and exact exponent slots remain immutable.
 // [[Rcpp::export]]
 void fast_ace_fit_update_cpp(SEXP prepared, const Rcpp::IntegerVector& states) {
-  Rcpp::XPtr<AceFitWorkspace> ws(prepared);
+  auto ws = ace_fit_pointer(prepared);
   if (ws.get() == NULL) Rcpp::stop("ACE fit workspace has been released.");
   if (states.size() != ws->tip_state.size()) Rcpp::stop("ACE state count does not match the prepared tree.");
   const int k = ws->rate_index.nrow();
@@ -1960,14 +2703,14 @@ void fast_ace_fit_update_cpp(SEXP prepared, const Rcpp::IntegerVector& states) {
 // One read per fit, no RNG scope and no per-objective R callbacks.
 // [[Rcpp::export(rng = false)]]
 double fast_ace_fit_recoveries_cpp(SEXP prepared) {
-  Rcpp::XPtr<AceFitWorkspace> ws(prepared);
+  auto ws = ace_fit_pointer(prepared);
   if (ws.get() == NULL) Rcpp::stop("ACE fit workspace has been released.");
   return ws->scratch.er_recoveries;
 }
 
 // [[Rcpp::export(rng = false)]]
 Rcpp::NumericVector fast_ace_fit_stability_cpp(SEXP prepared) {
-  Rcpp::XPtr<AceFitWorkspace> ws(prepared);
+  auto ws = ace_fit_pointer(prepared);
   if (ws.get() == NULL) Rcpp::stop("ACE fit workspace has been released.");
   return Rcpp::NumericVector::create(ws->scratch.stable_recoveries,
     ws->scratch.probability_recoveries);
@@ -1977,7 +2720,7 @@ Rcpp::NumericVector fast_ace_fit_stability_cpp(SEXP prepared) {
 Rcpp::List fast_ace_fit_liks_cpp(SEXP prepared, const arma::vec& par,
                                 const bool marginal = false,
                                 const bool recovery_guard = false) {
-  Rcpp::XPtr<AceFitWorkspace> ws(prepared);
+  auto ws = ace_fit_pointer(prepared);
   if (ws.get() == NULL) Rcpp::stop("ACE fit workspace has been released.");
   if (arma::any(par < 0.0) || !par.is_finite()) Rcpp::stop("par must be finite and non-negative.");
   arma::mat likelihood;
@@ -1991,7 +2734,7 @@ Rcpp::List fast_ace_fit_liks_cpp(SEXP prepared, const arma::vec& par,
 // Storage budget counts owned buffers, not R data or allocator overhead.
 // [[Rcpp::export(rng = false)]]
 double fast_ace_fit_bytes_cpp(SEXP prepared) {
-  Rcpp::XPtr<AceFitWorkspace> ptr(prepared);
+  auto ptr = ace_fit_pointer(prepared);
   if (ptr.get() == NULL) return 0;
   const AceFitWorkspace& w = *ptr;
   const AcePruningWorkspace& s = w.scratch;
@@ -2009,7 +2752,7 @@ double fast_ace_fit_bytes_cpp(SEXP prepared) {
 
 // [[Rcpp::export(rng = false)]]
 void fast_ace_fit_release_cpp(SEXP prepared) {
-  Rcpp::XPtr<AceFitWorkspace> ws(prepared);
+  auto ws = ace_fit_pointer(prepared);
   ws.release();
 }
 
@@ -2099,50 +2842,41 @@ Rcpp::List delta_mcmc_cpp(const arma::mat& probabilities,
   const double sum_log_x = arma::accu(arma::log(x));
   const double sum_log_1_minus_x = arma::accu(arma::log(1.0 - x));
 
-  // The trace length is determined solely by the controls.  Keeping this
-  // allocation and the trace writes local to the existing sampler preserves
-  // its random-number call order and its Delta estimate exactly.
+  // Write each chain directly to its R output column. The save counter
+  // starts at burn and resets to thin, so each column receives exactly
+  // 1 + (sim - burn) / thin entries.
   const int saved_per_chain = 1 + (sim - burn) / thin;
-  arma::vec alpha_trace1;
-  arma::vec beta_trace1;
-  arma::vec alpha_trace2;
-  arma::vec beta_trace2;
-  if (return_chains) {
-    alpha_trace1.set_size(saved_per_chain);
-    beta_trace1.set_size(saved_per_chain);
-    alpha_trace2.set_size(saved_per_chain);
-    beta_trace2.set_size(saved_per_chain);
-  }
+  const double total_saved = 2.0 * saved_per_chain;
+  const int n_saved_rows = return_chains ? saved_per_chain : 0;
+  const int n_chain = return_chains ? 2 : 0;
+  Rcpp::NumericMatrix alpha_trace(Rcpp::no_init(n_saved_rows, n_chain));
+  Rcpp::NumericMatrix beta_trace(Rcpp::no_init(n_saved_rows, n_chain));
 
   // Explicit sequencing makes the initialization RNG contract portable.
   const double alpha1 = R::rexp(1.0), beta1 = R::rexp(1.0);
-  const arma::vec chain1 = delta_chain_sums(
-    alpha1, beta1, x, lambda0, proposal_sd, sim, thin, burn,
+  const DeltaChainSums chain1 = delta_chain_sums(
+    alpha1, beta1, x, lambda0, proposal_sd, sim, thin, burn, total_saved,
     sum_log_x, sum_log_1_minus_x,
-    return_chains ? &alpha_trace1 : nullptr,
-    return_chains ? &beta_trace1 : nullptr
+    return_chains ? alpha_trace.begin() : nullptr,
+    return_chains ? beta_trace.begin() : nullptr
   );
   const double alpha2 = R::rexp(1.0), beta2 = R::rexp(1.0);
-  const arma::vec chain2 = delta_chain_sums(
-    alpha2, beta2, x, lambda0, proposal_sd, sim, thin, burn,
+  const DeltaChainSums chain2 = delta_chain_sums(
+    alpha2, beta2, x, lambda0, proposal_sd, sim, thin, burn, total_saved,
     sum_log_x, sum_log_1_minus_x,
-    return_chains ? &alpha_trace2 : nullptr,
-    return_chains ? &beta_trace2 : nullptr
+    return_chains ? alpha_trace.begin() + saved_per_chain : nullptr,
+    return_chains ? beta_trace.begin() + saved_per_chain : nullptr
   );
 
-  const double saved = chain1(2) + chain2(2);
-  if (saved <= 0.0) {
-    Rcpp::stop("No MCMC samples were saved.");
-  }
-  const double alpha_mean = (chain1(0) + chain2(0)) / saved;
-  const double beta_mean = (chain1(1) + chain2(1)) / saved;
-  const double delta = (chain1(3) + chain2(3)) / saved;
+  const double alpha_mean = chain1.alpha.mean_with(chain2.alpha, total_saved);
+  const double beta_mean = chain1.beta.mean_with(chain2.beta, total_saved);
+  const double delta = chain1.ratio.mean_with(chain2.ratio, total_saved);
 
   Rcpp::List out = Rcpp::List::create(
     Rcpp::Named("delta") = delta,
     Rcpp::Named("alpha_mean") = alpha_mean,
     Rcpp::Named("beta_mean") = beta_mean,
-    Rcpp::Named("n_saved") = saved,
+    Rcpp::Named("n_saved") = total_saved,
     Rcpp::Named("entropy") = x
   );
   if (recovery.below+recovery.above>0)
@@ -2150,14 +2884,7 @@ Rcpp::List delta_mcmc_cpp(const arma::mat& probabilities,
       Rcpp::Named("below")=recovery.below,Rcpp::Named("above")=recovery.above,
       Rcpp::Named("maximum_correction")=recovery.maximum_correction,
       Rcpp::Named("tolerance")=delta_entropy_tolerance(probabilities.n_cols));
-  if (return_chains) {
-    out["alpha_chain"] = arma::join_rows(alpha_trace1, alpha_trace2);
-    out["beta_chain"] = arma::join_rows(beta_trace1, beta_trace2);
-  } else {
-    // Keep a stable result schema for permutation workers while avoiding any
-    // trace allocation or copy when diagnostics are not requested.
-    out["alpha_chain"] = arma::mat(0, 0);
-    out["beta_chain"] = arma::mat(0, 0);
-  }
+  out["alpha_chain"] = alpha_trace;
+  out["beta_chain"] = beta_trace;
   return out;
 }

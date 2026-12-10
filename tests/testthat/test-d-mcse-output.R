@@ -10,13 +10,13 @@ test_that("D reports separate null P values and exact Bernoulli MCSE", {
   random_states <- matrix(rep(x, nsim), nrow = 10L)
   random_states[, 1L] <- rev(x)
   brownian_states <- matrix(rep(x, nsim), nrow = 10L)
-  brownian_states[, 1L] <- rev(x)
+  brownian_states[, 2L] <- rep(0:1, each = 5L)
   names(x) <- tree$tip.label
 
   fit <- fastphylosig::fast_d(
     tree, x, nsim = nsim, test = TRUE, return_sim = TRUE,
     random_states = random_states, brownian_states = brownian_states,
-    verbose = FALSE
+    verbose = FALSE, p_method = "legacy"
   )
   observed <- fit$Parameters$Observed
   random <- fit$Permutations$random
@@ -52,12 +52,12 @@ test_that("D matrix output carries null-specific diagnostics", {
   X <- cbind(trait_a = x, trait_b = 1 - x)
   nsim <- 5L
   random_states <- matrix(rep(x, nsim), nrow = 9L)
-  brownian_states <- matrix(rep(1 - x, nsim), nrow = 9L)
+  brownian_states <- matrix(rep(c(rep(0, 5), rep(1, 4)), nsim), nrow = 9L)
 
   fit <- fastphylosig::fast_d(
     tree, X, nsim = nsim, test = TRUE, return_sim = TRUE,
     random_states = random_states, brownian_states = brownian_states,
-    verbose = FALSE
+    verbose = FALSE, p_method = "legacy"
   )
   expected <- c(
     "P_random", "P_Brownian", "MCSE_P_random", "MCSE_P_Brownian",
@@ -116,4 +116,49 @@ test_that("test = FALSE hides P and MCSE but retains simulation counts", {
   expect_equal(fit$nsim_requested, 8L)
   expect_equal(fit$nsim_successful_random, 8L)
   expect_equal(fit$nsim_successful_brownian, 8L)
+})
+
+test_that("D reports incomplete calibration without a requested test", {
+  tree <- ape::stree(8L, "balanced")
+  tree$edge.length <- rep(1, nrow(tree$edge))
+  x <- stats::setNames(rep(0:1, 4L), tree$tip.label)
+  random <- cbind(c(0, 0, 1, 1, 0, 0, 1, 1), x, rep(c(-1.7e308, 1.7e308), 4L))
+  brownian <- matrix(rep(c(rep(0, 4L), rep(1, 4L)), 3L), nrow = 8L)
+  args <- list(tree = tree, random_states = random, brownian_states = brownian,
+    nsim = 3L, return_sim = TRUE, progress = FALSE)
+
+  set.seed(271)
+  seed <- .Random.seed
+  fit <- do.call(fast_d, c(args, list(x = x, test = FALSE)))
+  tested <- do.call(fast_d, c(args, list(x = x, test = TRUE)))
+  expect_identical(.Random.seed, seed)
+  expect_identical(fit$DEstimate, 1.5)
+  expect_identical(tested$DEstimate, fit$DEstimate)
+  expect_identical(fit$status, "partial")
+  expect_identical(tested$status, fit$status)
+  expect_equal(fit$nsim_successful_random, 2L)
+  expect_equal(fit$nsim_failed_random, 1L)
+  expect_equal(fit$nsim_successful_brownian, 3L)
+  expect_true(is.infinite(fit$Permutations$random[[3L]]))
+  expect_true(is.na(fit$P_random) && is.na(fit$P_Brownian))
+  expect_true(is.na(tested$P_random) && is.finite(tested$P_Brownian))
+})
+
+test_that("D normalization overflow leaves estimates and P unavailable", {
+  tree <- ape::stree(8L, "balanced")
+  tree$edge.length <- rep(1, nrow(tree$edge))
+  x <- stats::setNames(rep(0:1, 4L), tree$tip.label)
+  random <- matrix(x * 1e-310, nrow = 8L, ncol = 3L)
+  brownian <- matrix(rep(c(rep(0, 4L), rep(1e-310, 4L)), 3L), nrow = 8L)
+
+  for (input in list(x, cbind(a = x, b = x))) {
+    fit <- fast_d(tree, input, test = TRUE, nsim = 3L,
+      random_states = random, brownian_states = brownian, progress = FALSE)
+    expect_true(all(is.na(fit$estimate)))
+    expect_true(all(fit$status == "failed"))
+    expect_true(all(grepl("normalized D exceeds floating-point range", fit$message)))
+    expect_true(all(fit$nsim_successful_random == 3L))
+    expect_true(all(fit$nsim_successful_brownian == 3L))
+    expect_true(all(is.na(fit$P_random) & is.na(fit$P_Brownian)))
+  }
 })

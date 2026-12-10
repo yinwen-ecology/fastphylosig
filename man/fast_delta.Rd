@@ -79,6 +79,9 @@ diagnostics before interpreting short runs. Results expose a
 results also provide a \code{timing} list field. Per-trait \code{status} and
 \code{message}/\code{note} fields distinguish successful, partial,
 invalid-trait, insufficient-data, and failed calculations.
+For batch results, the \code{delta_stochastic} attribute reports requested
+and successful iteration, saved-draw, and permutation counts summed over
+traits. Per-trait counts are retained in the result table.
 
 Fewer than two species shared globally by the tree and data is a call-level
 error. After matching and trait-wise NA pruning, Delta returns a per-trait
@@ -140,6 +143,9 @@ from results. PSOCK workers use owned per-fit scratch.
 Version 0.3.2.9000 corrects both posterior aggregation and MH acceptance.
 Results and RNG trajectories intentionally differ from earlier versions.
 \code{ESS_Delta} and \code{split_Rhat_Delta} assess the beta/alpha sequence.
+These and the rank-based diagnostics are included in summaries and tabular
+exports. \code{rate_weakly_identified} marks an ER fit on the independence
+plateau separately from MCMC diagnostics.
 These are traditional split R-hat and bounded-lag ESS, not rank-normalized
 or tail diagnostics. The separate rank-normalized fields use pooled mid-ranks,
 split chains and Geyer's positive/monotone ESS sequence with FFT autocovariance.

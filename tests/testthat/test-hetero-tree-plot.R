@@ -88,6 +88,24 @@ test_that("tree plots support K/lambda, unavailable crowns and prepared trees", 
   expect_error(plot(h, tree = z$tree, show_legend = NA), "TRUE or FALSE")
 })
 
+test_that("a tree plot can leave the RNG seed uninitialized", {
+  z <- .hetero_fixture()
+  result <- fast_hetero(z$tree, z$X, nodes = z$nodes, progress = FALSE)
+  file <- tempfile(fileext = ".pdf")
+  grDevices::pdf(file)
+  on.exit({ grDevices::dev.off(); unlink(file) }, add = TRUE)
+
+  seed <- get0(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+  on.exit({
+    if (!is.null(seed)) assign(".Random.seed", seed, envir = .GlobalEnv)
+    else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE))
+      rm(".Random.seed", envir = .GlobalEnv)
+  }, add = TRUE)
+  if (!is.null(seed)) rm(".Random.seed", envir = .GlobalEnv)
+  plot(result, tree = z$tree)
+  expect_false(exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE))
+})
+
 test_that("unavailable nested crowns override enclosing estimates on tree plots", {
   z <- .hetero_fixture()
   core <- compile_tree_cpp(z$tree$edge, z$tree$edge.length, 64L)
@@ -102,6 +120,124 @@ test_that("unavailable nested crowns override enclosing estimates on tree plots"
   p <- plot(h, tree = z$tree, node_labels = TRUE)
   expect_true(all(p$edge_colors[p$edge_owner == 1L] == "grey80"))
   expect_true(all(p$edge_colors[p$edge_owner == 2L] != "grey80"))
+})
+
+test_that("tree layout can be returned without drawing crown annotations", {
+  z <- .hetero_fixture()
+  fit <- fast_hetero(z$tree, z$X[, 1L], nodes = z$nodes, min_tips = 10L,
+    overall = TRUE, progress = FALSE)
+  grDevices::pdf(NULL)
+  on.exit(grDevices::dev.off(), add = TRUE)
+  drawn <- plot(fit, tree = z$tree, node_labels = TRUE)
+  ape_plot <- ape::plot.phylo
+  testthat::local_mocked_bindings(
+    plot.phylo = function(..., plot, main) {
+      expect_identical(plot, FALSE)
+      expect_null(main)
+      ape_plot(..., plot = plot, main = main)
+    },
+    nodelabels = function(...) stop("tree layout drew node annotations"),
+    .package = "ape"
+  )
+  testthat::local_mocked_bindings(
+    legend = function(...) stop("tree layout drew a legend"), .package = "graphics"
+  )
+  layout <- plot(fit, tree = z$tree, plot = FALSE, node_labels = TRUE)
+  expect_identical(layout, drawn)
+})
+
+test_that("extreme finite branches can be plotted with annotations", {
+  tree <- ape::stree(8L, "balanced")
+  nodes <- tree$edge[tree$edge[, 1L] == 9L, 2L]
+  x <- stats::setNames(c(0, .2, 1, 2, 0, .5, 1, 2), tree$tip.label)
+  grDevices::pdf(NULL)
+  on.exit(grDevices::dev.off(), add = TRUE)
+  for (branch in c(5e307, 5e-310)) {
+    tree$edge.length <- rep(branch, nrow(tree$edge))
+    fit <- fast_hetero(tree, x, method = "K", nodes = nodes, min_tips = 3L,
+      progress = FALSE)
+    for (type in c("phylogram", "fan", "unrooted")) {
+      expect_silent(draw <- plot(fit, tree = tree, type = type))
+      expect_true(all(is.finite(graphics::par("usr"))))
+      expect_equal(draw$plot_branch_unit / branch, 3)
+      expect_identical(draw$tree$edge.length, tree$edge.length)
+      expect_identical(draw$clades$estimate, fit$clades$estimate)
+    }
+    limit <- c(0, 3.2 * branch)
+    expect_silent(draw <- plot(fit, tree = tree, x.lim = limit, xaxs = "i"))
+    expect_equal(graphics::par("usr")[1:2], limit / draw$plot_branch_unit)
+  }
+})
+
+test_that("sparse source node IDs work in selection, calibration and tree plots", {
+  tree <- ape::read.tree(text = paste0(
+    "(((a:1,b:1):1,(c:1,d:1):1):1,((e:1,f:1):1,(g:1,h:1):1):1);"
+  ))
+  nt <- ape::Ntip(tree)
+  nodes <- tree$edge[tree$edge[, 1L] == nt + 1L, 2L]
+  sparse <- tree
+  shift <- 1000000000L
+  internal <- sparse$edge > nt
+  sparse$edge[internal] <- sparse$edge[internal] + shift
+  tree$node.label <- sparse$node.label <- paste0("crown", seq_len(tree$Nnode))
+  x <- stats::setNames(c(4, 1, 3, 2, 7, 6, 8, 5), tree$tip.label)
+  expect_true(check_tree(sparse, "K")$ready)
+  for (method in c("K", "lambda")) {
+    set.seed(598)
+    dense <- fast_hetero(tree, x, method, nodes = nodes, min_tips = 4L,
+      test = TRUE, nsim = 7L, keep_null = TRUE, overall_test = TRUE,
+      progress = FALSE)
+    seed <- .Random.seed
+    set.seed(598)
+    actual <- fast_hetero(sparse, x, method, nodes = nodes + shift,
+      min_tips = 4L, test = TRUE, nsim = 7L, keep_null = TRUE,
+      overall_test = TRUE, progress = FALSE)
+    expect_identical(.Random.seed, seed)
+    expect_identical(actual$selection$nodes, nodes + shift)
+    expect_identical(unname(actual$selection$tips), unname(dense$selection$tips))
+    expect_identical(actual$clades$node, dense$clades$node + shift)
+    expect_identical(actual$clades[setdiff(names(actual$clades), "node")],
+                     dense$clades[setdiff(names(dense$clades), "node")])
+    expect_identical(actual$heterogeneity, dense$heterogeneity)
+    expect_identical(actual$overall, dense$overall)
+    expect_identical(actual$null, dense$null)
+  }
+  automatic <- fast_hetero(sparse, x, min_tips = 4L, max_tips = 4L, progress = FALSE)
+  expect_identical(automatic$selection$nodes, nodes + shift)
+  expect_error(fast_hetero(sparse, x, nodes = nodes, progress = FALSE),
+               "internal node numbers in the supplied tree")
+
+  grDevices::pdf(NULL)
+  on.exit(grDevices::dev.off(), add = TRUE)
+  dense_plot <- plot(dense, tree = tree)
+  sparse_plot <- plot(actual, tree = sparse, node_labels = TRUE)
+  expect_identical(sparse_plot$tree, dense_plot$tree)
+  expect_identical(sparse_plot$edge_colors, dense_plot$edge_colors)
+  expect_identical(unname(sparse_plot$source_to_plot), dense_plot$source_to_plot)
+  expect_identical(sparse_plot$source_to_plot[[as.character(nt + 1L + shift)]], nt + 1L)
+})
+
+test_that("heterogeneity printing accepts an explicit row.names argument", {
+  z <- .hetero_fixture()
+  fit <- fast_hetero(z$tree, z$X[, 1L], nodes = z$nodes, min_tips = 10L,
+    overall = TRUE, progress = FALSE)
+  rownames(fit$overall) <- "overall_row"
+  rownames(fit$heterogeneity) <- "clades_row"
+  for (label in c("overall_row", "clades_row")) {
+    expect_false(any(grepl(label, capture.output(print(fit)), fixed = TRUE)))
+    expect_true(any(grepl(label, capture.output(print(fit, row.names = TRUE)), fixed = TRUE)))
+  }
+})
+
+test_that("non-finite continuous crown traits are reported below min_tips", {
+  z <- .hetero_fixture()
+  x <- cbind(valid = z$X[, 1L], bad = NA_real_, missing = NA_real_)
+  first <- seq_len(2L)
+  x[first, "bad"] <- c(1, NaN)
+  x[first, "missing"] <- c(1, NA_real_)
+  fit <- fast_hetero(z$tree, x, nodes = 65L, min_tips = 10L, progress = FALSE)
+  expect_identical(fit$clades$status, c("ok", "invalid_trait", "insufficient_data"))
+  expect_identical(fit$clades$n_species[2:3], c(1L, 1L))
 })
 
 test_that("overall signal tests reuse public engines on all observed tree tips", {
@@ -170,4 +306,23 @@ test_that("overall analysis is optional and cannot change the BM reference", {
   expect_error(fast_hetero(z$tree, z$X, overall = NA), "TRUE or FALSE")
   expect_error(fast_hetero(z$tree, z$X, overall_test = NA), "TRUE or FALSE")
   expect_error(fast_hetero(z$tree, z$X, overall_test = TRUE, overall_nsim = 0), "overall_nsim")
+})
+
+test_that("local-to-overall summaries preserve trait order across crowns", {
+  z <- .hetero_fixture()
+  x <- cbind(z = z$X[, 1L], a = NA_real_, m = cos(seq_len(64L)))
+  x[1:27, "m"] <- NA_real_
+  for (method in c("K", "lambda")) {
+    fit <- fast_hetero(z$tree, x, method, nodes = rev(z$nodes), min_tips = 10L,
+      overall = TRUE, progress = FALSE)
+    values <- if (method == "K") fit$clades$log_ratio_overall else fit$clades$difference_overall
+    expected <- vapply(colnames(x), function(trait) {
+      effect <- values[fit$clades$trait == trait & is.finite(values)]
+      if (length(effect)) sqrt(mean(effect^2)) else NA_real_
+    }, numeric(1L), USE.NAMES = FALSE)
+    expect_true(is.finite(expected[1L]))
+    expect_true(is.finite(expected[3L]))
+    expect_identical(fit$heterogeneity$trait, colnames(x))
+    expect_identical(fit$heterogeneity$local_global_deviation, expected)
+  }
 })

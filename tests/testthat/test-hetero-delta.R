@@ -1,5 +1,55 @@
 .hetero_delta_control <- list(model = "ER", mcmc_sim = 1200L, thin = 5L, burn = 100L)
 
+test_that("non-finite Delta columns do not alter valid batch analyses", {
+  z <- .hetero_fixture()
+  x <- data.frame(good = rep(c("A", "B", "C"), length.out = 64L),
+    row.names = z$tree$tip.label)
+  numeric_states <- rep(1:3, length.out = 64L)
+  mixed <- data.frame(infinite = replace(numeric_states, 1L, Inf), good = x$good,
+    nan = replace(numeric_states, 35L, NaN), row.names = rownames(x))
+  select_trait <- function(table) {
+    table <- table[table$trait == "good", , drop = FALSE]
+    rownames(table) <- NULL
+    table
+  }
+  run <- function(data, control, test = TRUE) suppressWarnings(fast_hetero(z$tree,
+    data, "Delta", nodes = z$nodes, min_tips = 20L, test = test, nsim = 3L,
+    overall_test = test, overall_nsim = 2L, clade_test = test, clade_nsim = 2L,
+    keep_null = TRUE, delta_control = control, progress = FALSE))
+  plugin <- .hetero_delta_control
+  nuisance <- c(plugin, list(reference_test = "nuisance", state_space = c("A", "B", "C"),
+    nuisance_control = list(max_boxes = 2L)))
+  for (control in list(plugin, nuisance)) {
+    set.seed(1511)
+    regular <- run(x, control)
+    seed <- .Random.seed
+    set.seed(1511)
+    batch <- run(mixed, control)
+    expect_identical(.Random.seed, seed)
+    expect_identical(select_trait(batch$clades), regular$clades)
+    expect_identical(select_trait(batch$overall), regular$overall)
+    fields <- setdiff(names(regular$heterogeneity), "reference_model")
+    expect_identical(select_trait(batch$heterogeneity)[fields], regular$heterogeneity[fields])
+    expect_length(regular$null$good, 3L)
+    expect_identical(batch$null$good, regular$null$good)
+    expect_identical(names(batch$null), names(mixed))
+    bad <- c(1L, 3L)
+    expect_true(all(vapply(batch$null[bad], is.null, logical(1L))))
+    expect_identical(batch$heterogeneity$status[bad], rep("invalid_trait", 2L))
+    expect_true(all(grepl("non-finite", batch$heterogeneity$message[bad])))
+    expect_true(all(is.na(batch$heterogeneity$P_heterogeneity[bad])))
+    expect_identical(batch$overall$status[bad], rep("invalid_trait", 2L))
+    expect_identical(batch$overall$n_species[bad], c(64L, 63L))
+    local <- batch$clades[batch$clades$trait != "good", ]
+    expect_true(all(local$status == "invalid_trait" & is.na(local$n_states)))
+    expect_true(all(lengths(local$state_counts) == 0L))
+    expect_identical(local$n_species, c(32L, 32L, 32L, 31L))
+  }
+  descriptive <- run(mixed, plugin, test = FALSE)
+  expect_identical(descriptive$heterogeneity$status, c("invalid_trait", "descriptive", "invalid_trait"))
+  expect_error(run(mixed["infinite"], plugin), "non-finite values")
+})
+
 test_that("Delta crowns reuse the specialist estimator and serial RNG", {
   z <- .hetero_fixture()
   X <- data.frame(three = rep(c("A", "B", "C"), length.out = 64),

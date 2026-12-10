@@ -12,14 +12,16 @@ supplied as names or row names unless rows are already in
 \item{X}{Deprecated compatibility alias for \code{data}. Supply only one of
 \code{data} and \code{X}.}
 \item{prune}{Whether to drop tree tips that are absent from \code{data}.
-When FALSE, the tree is retained and only shared data rows are returned.}
+  When FALSE, the tree is retained and only shared data rows are returned.
+  Pruning a \code{simmap} tree uses \pkg{phytools} to preserve branch mappings.}
 \item{verbose}{Whether to print a short matching message.}
 }
 \description{
 Matches a phylogeny and trait table without silently discarding information.
 The returned object contains the matched tree, the trait table reordered in
 tree-tip order, and a report listing matched species, removed tree tips, and
-removed data rows.
+removed data rows. Matching a prepared tree uses its current tree
+annotations, including any edits to internal node labels.
 }
 \value{
 A list with elements \code{tree}, \code{X}, \code{data}, \code{report},

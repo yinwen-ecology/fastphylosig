@@ -12,12 +12,14 @@ plot_signal(result, p_col = NULL, alpha = 0.05, main = NULL,
 \item{result}{Result produced by \code{\link{fast_signal}},
 \code{\link{fast_k}}, \code{\link{fast_lambda}}, \code{\link{fast_d}},
 or \code{\link{fast_delta}}.}
-\item{p_col}{Optional P-value column for data.frame results. For D results
+\item{p_col}{Optional P-value column for data.frame results. Use numeric
+probabilities between zero and one or their text representation. For D results
 the default selects the fitted random-null probability. Recognized canonical
 and legacy aliases select their corresponding null under \code{null = "auto"}.
 An explicitly present alias is honored even if another alias differs.
-A custom table column is retained under \code{null = "auto"}; an explicit
-\code{null} takes precedence over a P-value column for the other null.}
+A custom table column is used under \code{null = "auto"} and labelled alongside
+both fitted probabilities in a single-trait D overlay. An explicit \code{null}
+takes precedence over a P-value column for the other null.}
 \item{alpha}{Significance level used for coloring observed signal lines.}
 \item{null}{For D calibration plots, which null simulation to plot. \code{"auto"}
 draws both the random and Brownian D null distributions for a single-trait
@@ -57,9 +59,13 @@ Invisibly returns the normalized plotting data. K and Delta plots include
 \code{sim}, \code{null_model}, \code{n_sim}, and \code{tail_direction}.
 Single-trait D overlay plots include \code{sim_random}, \code{sim_brownian},
 \code{Pval1}, \code{Pval0}, \code{n_sim}, \code{plot_type = "D_calibration"},
-\code{P_random_display}, and \code{P_Brownian_display}. Lambda plots include
+\code{P_random_display}, and \code{P_Brownian_display}. When density plot
+coordinates are scaled, \code{plot_signal_unit} gives the x-axis unit.
+Estimates and simulations are returned in the original units. Lambda plots include
 \code{plot_type = "lambda_profile"} when a stored profile is available, plus
-\code{profile}, \code{ci_lower}, \code{ci_upper}, and \code{LR}. Old lambda
+\code{profile}, \code{ci_lower}, \code{ci_upper}, and \code{LR}. When the
+lambda axis requires scaled coordinates, \code{plot_lambda_unit} gives
+their unit. Estimates and profile values are returned in the original units. Old lambda
 results without a profile return \code{plot_type = "lambda_lr_summary"}.
 }
 \examples{

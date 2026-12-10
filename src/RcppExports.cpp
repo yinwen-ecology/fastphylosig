@@ -21,6 +21,16 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// canonical_label_payload_cpp
+Rcpp::RawVector canonical_label_payload_cpp(const Rcpp::List& keys);
+RcppExport SEXP _fastphylosig_canonical_label_payload_cpp(SEXP keysSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< const Rcpp::List& >::type keys(keysSEXP);
+    rcpp_result_gen = Rcpp::wrap(canonical_label_payload_cpp(keys));
+    return rcpp_result_gen;
+END_RCPP
+}
 // canonical_tree_graph_cpp
 Rcpp::List canonical_tree_graph_cpp(const Rcpp::IntegerMatrix& edge, const Rcpp::NumericVector& edge_length, const int n_tip, const int n_node, const Rcpp::IntegerVector& tip_order);
 RcppExport SEXP _fastphylosig_canonical_tree_graph_cpp(SEXP edgeSEXP, SEXP edge_lengthSEXP, SEXP n_tipSEXP, SEXP n_nodeSEXP, SEXP tip_orderSEXP) {
@@ -181,8 +191,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // phylo_d_sums_cpp
-arma::vec phylo_d_sums_cpp(const arma::mat& states, const Rcpp::IntegerMatrix& edge, const arma::vec& edge_length, const int n_tip, const int n_threads);
-RcppExport SEXP _fastphylosig_phylo_d_sums_cpp(SEXP statesSEXP, SEXP edgeSEXP, SEXP edge_lengthSEXP, SEXP n_tipSEXP, SEXP n_threadsSEXP) {
+arma::vec phylo_d_sums_cpp(const arma::mat& states, const Rcpp::IntegerMatrix& edge, const arma::vec& edge_length, const int n_tip, const int n_threads, const bool legacy_polytomy);
+RcppExport SEXP _fastphylosig_phylo_d_sums_cpp(SEXP statesSEXP, SEXP edgeSEXP, SEXP edge_lengthSEXP, SEXP n_tipSEXP, SEXP n_threadsSEXP, SEXP legacy_polytomySEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -191,7 +201,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< const arma::vec& >::type edge_length(edge_lengthSEXP);
     Rcpp::traits::input_parameter< const int >::type n_tip(n_tipSEXP);
     Rcpp::traits::input_parameter< const int >::type n_threads(n_threadsSEXP);
-    rcpp_result_gen = Rcpp::wrap(phylo_d_sums_cpp(states, edge, edge_length, n_tip, n_threads));
+    Rcpp::traits::input_parameter< const bool >::type legacy_polytomy(legacy_polytomySEXP);
+    rcpp_result_gen = Rcpp::wrap(phylo_d_sums_cpp(states, edge, edge_length, n_tip, n_threads, legacy_polytomy));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -712,15 +723,16 @@ BEGIN_RCPP
 END_RCPP
 }
 // fast_k_tree_batch_cpp
-Rcpp::List fast_k_tree_batch_cpp(const Rcpp::List& compiled_tree, const Rcpp::NumericMatrix& X, const int trait_chunk);
-RcppExport SEXP _fastphylosig_fast_k_tree_batch_cpp(SEXP compiled_treeSEXP, SEXP XSEXP, SEXP trait_chunkSEXP) {
+Rcpp::List fast_k_tree_batch_cpp(const Rcpp::List& compiled_tree, const Rcpp::NumericMatrix& X, const int trait_chunk, const bool report_diagnostics);
+RcppExport SEXP _fastphylosig_fast_k_tree_batch_cpp(SEXP compiled_treeSEXP, SEXP XSEXP, SEXP trait_chunkSEXP, SEXP report_diagnosticsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< const Rcpp::List& >::type compiled_tree(compiled_treeSEXP);
     Rcpp::traits::input_parameter< const Rcpp::NumericMatrix& >::type X(XSEXP);
     Rcpp::traits::input_parameter< const int >::type trait_chunk(trait_chunkSEXP);
-    rcpp_result_gen = Rcpp::wrap(fast_k_tree_batch_cpp(compiled_tree, X, trait_chunk));
+    Rcpp::traits::input_parameter< const bool >::type report_diagnostics(report_diagnosticsSEXP);
+    rcpp_result_gen = Rcpp::wrap(fast_k_tree_batch_cpp(compiled_tree, X, trait_chunk, report_diagnostics));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -804,11 +816,22 @@ Rcpp::List compile_tree_cpp(SEXP edge, SEXP edge_length, SEXP n_tip);
 RcppExport SEXP _fastphylosig_compile_tree_cpp(SEXP edgeSEXP, SEXP edge_lengthSEXP, SEXP n_tipSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< SEXP >::type edge(edgeSEXP);
     Rcpp::traits::input_parameter< SEXP >::type edge_length(edge_lengthSEXP);
     Rcpp::traits::input_parameter< SEXP >::type n_tip(n_tipSEXP);
     rcpp_result_gen = Rcpp::wrap(compile_tree_cpp(edge, edge_length, n_tip));
+    return rcpp_result_gen;
+END_RCPP
+}
+// compile_pruned_tree_cpp
+Rcpp::List compile_pruned_tree_cpp(SEXP edge, SEXP edge_length, SEXP n_tip);
+RcppExport SEXP _fastphylosig_compile_pruned_tree_cpp(SEXP edgeSEXP, SEXP edge_lengthSEXP, SEXP n_tipSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< SEXP >::type edge(edgeSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type edge_length(edge_lengthSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type n_tip(n_tipSEXP);
+    rcpp_result_gen = Rcpp::wrap(compile_pruned_tree_cpp(edge, edge_length, n_tip));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -827,6 +850,7 @@ END_RCPP
 
 static const R_CallMethodDef CallEntries[] = {
     {"_fastphylosig_canonical_order_bytes_cpp", (DL_FUNC) &_fastphylosig_canonical_order_bytes_cpp, 1},
+    {"_fastphylosig_canonical_label_payload_cpp", (DL_FUNC) &_fastphylosig_canonical_label_payload_cpp, 1},
     {"_fastphylosig_canonical_tree_graph_cpp", (DL_FUNC) &_fastphylosig_canonical_tree_graph_cpp, 5},
     {"_fastphylosig_phylo_d_stream_cpp", (DL_FUNC) &_fastphylosig_phylo_d_stream_cpp, 9},
     {"_fastphylosig_delta_warning_reason_cpp", (DL_FUNC) &_fastphylosig_delta_warning_reason_cpp, 2},
@@ -838,7 +862,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastphylosig_lambda_loglik_spectral_cpp", (DL_FUNC) &_fastphylosig_lambda_loglik_spectral_cpp, 6},
     {"_fastphylosig_lambda_loglik_spectral_projected_cpp", (DL_FUNC) &_fastphylosig_lambda_loglik_spectral_projected_cpp, 5},
     {"_fastphylosig_lambda_loglik_spectral_projected_batch_cpp", (DL_FUNC) &_fastphylosig_lambda_loglik_spectral_projected_batch_cpp, 6},
-    {"_fastphylosig_phylo_d_sums_cpp", (DL_FUNC) &_fastphylosig_phylo_d_sums_cpp, 5},
+    {"_fastphylosig_phylo_d_sums_cpp", (DL_FUNC) &_fastphylosig_phylo_d_sums_cpp, 6},
     {"_fastphylosig_brownian_threshold_cpp", (DL_FUNC) &_fastphylosig_brownian_threshold_cpp, 2},
     {"_fastphylosig_brownian_tree_threshold_cpp", (DL_FUNC) &_fastphylosig_brownian_tree_threshold_cpp, 5},
     {"_fastphylosig_heterogeneity_mk_prepare_cpp", (DL_FUNC) &_fastphylosig_heterogeneity_mk_prepare_cpp, 3},
@@ -879,13 +903,14 @@ static const R_CallMethodDef CallEntries[] = {
     {"_fastphylosig_heterogeneity_delta_between_cpp", (DL_FUNC) &_fastphylosig_heterogeneity_delta_between_cpp, 1},
     {"_fastphylosig_fast_k_tree_permutation_cpp", (DL_FUNC) &_fastphylosig_fast_k_tree_permutation_cpp, 9},
     {"_fastphylosig_k_strategy_cpp", (DL_FUNC) &_fastphylosig_k_strategy_cpp, 7},
-    {"_fastphylosig_fast_k_tree_batch_cpp", (DL_FUNC) &_fastphylosig_fast_k_tree_batch_cpp, 3},
+    {"_fastphylosig_fast_k_tree_batch_cpp", (DL_FUNC) &_fastphylosig_fast_k_tree_batch_cpp, 4},
     {"_fastphylosig_heterogeneity_bm_k_cpp", (DL_FUNC) &_fastphylosig_heterogeneity_bm_k_cpp, 3},
     {"_fastphylosig_fast_lambda_tree_fixed_cpp", (DL_FUNC) &_fastphylosig_fast_lambda_tree_fixed_cpp, 5},
     {"_fastphylosig_fast_lambda_tree_optimize_cpp", (DL_FUNC) &_fastphylosig_fast_lambda_tree_optimize_cpp, 9},
     {"_fastphylosig_heterogeneity_lambda_calibrate_cpp", (DL_FUNC) &_fastphylosig_heterogeneity_lambda_calibrate_cpp, 7},
     {"_fastphylosig_group_na_masks_cpp", (DL_FUNC) &_fastphylosig_group_na_masks_cpp, 1},
     {"_fastphylosig_compile_tree_cpp", (DL_FUNC) &_fastphylosig_compile_tree_cpp, 3},
+    {"_fastphylosig_compile_pruned_tree_cpp", (DL_FUNC) &_fastphylosig_compile_pruned_tree_cpp, 3},
     {"_fastphylosig_tree_core_validate_cpp", (DL_FUNC) &_fastphylosig_tree_core_validate_cpp, 3},
     {NULL, NULL, 0}
 };

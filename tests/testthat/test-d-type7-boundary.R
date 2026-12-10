@@ -37,6 +37,79 @@ test_that('D matrix thresholds agree independently with R type-7 quantiles', {
   }
   expect_equal(as.vector(fastphylosig:::brownian_threshold_cpp(
     matrix(0:3, 4L), .25)), c(1L, 0L, 0L, 0L))
+  expect_error(fastphylosig:::brownian_threshold_cpp(matrix(0:3, 4L), NaN),
+               "prop_state1")
+})
+
+test_that("D preserves Brownian prevalence when short-branch increments round away", {
+  tree <- ape::read.tree(text =
+    "(((a:1e-40,b:1e-40):1e-40,c:1e-40):1,d:1);")
+  observed <- c(a = 0, b = 1, c = 0, d = 1)
+  nsim <- 32L
+  crown <- ape::getMRCA(tree, 1:3)
+  sisters <- ape::getMRCA(tree, 1:2)
+  from_increments <- function(increment) {
+    # Subtracting the common shift within the three-tip crown gives the
+    # rank independently, without adding 1e-20 increments to an O(1) value.
+    relative <- increment[1:3] + c(increment[sisters], increment[sisters], 0)
+    crown_rank <- order(relative)
+    rank <- if (increment[crown] < increment[4L]) c(crown_rank, 4L) else c(4L, crown_rank)
+    as.integer(1:4 %in% rank[1:2])
+  }
+  draws <- function(phy) {
+    inc <- numeric(7L)
+    stack <- 5L
+    children <- split(seq_len(nrow(phy$edge)), phy$edge[, 1L])
+    while (length(stack)) {
+      node <- tail(stack, 1L)
+      stack <- head(stack, -1L)
+      for (row in children[[as.character(node)]]) {
+        child <- phy$edge[row, 2L]
+        inc[child] <- sqrt(phy$edge.length[row]) * rnorm(1L)
+        if (child > 4L) stack <- c(stack, child)
+      }
+    }
+    from_increments(inc)
+  }
+
+  prune <- ape::reorder.phylo(tree, "pruningwise")
+  set.seed(872)
+  expected <- replicate(nsim, draws(prune))
+  seed <- .Random.seed
+  set.seed(872)
+  actual <- brownian_tree_threshold_cpp(prune$edge, prune$edge.length, 4L, nsim, .5)
+  expect_identical(actual, expected)
+  expect_identical(.Random.seed, seed)
+  expect_equal(colSums(actual), rep(2, nsim))
+  expect_error(brownian_tree_threshold_cpp(prune$edge, prune$edge.length, 4L, nsim, NA_real_),
+               "prop_state1")
+
+  set.seed(872)
+  for (sim in seq_len(nsim)) for (k in 3:1) runif(1, 0, k + 1)
+  expected <- replicate(nsim, draws(prune))
+  seed <- .Random.seed
+  expected_contrast <- phylo_d_sums_cpp(expected, prune$edge, prune$edge.length, 4L)
+  set.seed(872)
+  actual <- fast_d(tree, observed, nsim = nsim, return_sim = TRUE, progress = FALSE)
+  expect_equal(actual$Permutations$brownian, as.numeric(expected_contrast))
+  expect_identical(.Random.seed, seed)
+
+  core <- compile_tree_cpp(tree$edge, tree$edge.length, 4L)
+  nodes <- core$preorder[core$preorder != core$root]
+  set.seed(872)
+  expected <- replicate(nsim, {
+    for (k in 3:1) runif(1, 0, k + 1)
+    inc <- numeric(7L)
+    inc[nodes] <- rnorm(length(nodes)) * sqrt(core$branch_length_by_node[nodes])
+    from_increments(inc)
+  })
+  seed <- .Random.seed
+  expected_contrast <- phylo_d_sums_cpp(expected, prune$edge, prune$edge.length, 4L)
+  set.seed(872)
+  fit <- heterogeneity_d_calibrate_cpp(list(core), list(observed), nsim,
+    nsim = 0L, test = FALSE, keep_null = FALSE)
+  expect_equal(fit$D_mean_Brownian, mean(expected_contrast))
+  expect_identical(.Random.seed, seed)
 })
 
 test_that('D tree thresholding preserves prevalence, branch draws and strict ties', {
@@ -84,7 +157,7 @@ test_that('rare-state fast_d streaming and compatibility use independently calib
       brownian, tree$edge, tree$edge.length, n)
     set.seed(912)
     fit <- fastphylosig::fast_d(tree, x, nsim = nsim, chunk_size = 32L,
-                               verbose = FALSE, progress = FALSE)
+                               verbose = FALSE, progress = FALSE, p_method = "legacy")
     expect_identical(.Random.seed, reference_seed)
     expect_equal(fit$Permutations$brownian, as.numeric(expected), tolerance = 1e-12)
     expect_gt(fit$Parameters$MeanBrownian, 0)
@@ -92,7 +165,8 @@ test_that('rare-state fast_d streaming and compatibility use independently calib
     expect_equal(fit$DEstimate,
       (fit$Parameters$Observed - mean(expected)) /
         (fit$Parameters$MeanRandom - mean(expected)), tolerance = 1e-12)
-    expect_equal(fit$P_Brownian, mean(expected > fit$Parameters$Observed))
+    observed <- fit$Parameters$Observed
+    expect_equal(fit$P_Brownian, mean(expected > observed))
     # Force compatibility generation with supplied random states.
     random <- matrix(rep(ds, nsim), nrow = n)
     set.seed(913)

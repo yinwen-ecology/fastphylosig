@@ -45,20 +45,6 @@ CladeIndex clade_index(const Rcpp::List& core) {
   return x;
 }
 
-double lambda_bound(const Rcpp::List& core) {
-  const int n_tip = Rcpp::as<int>(core["n_tip"]);
-  const Rcpp::NumericVector depth = core["root_distance"];
-  const Rcpp::IntegerVector parent = core["parent"];
-  double h = 0.0, low = std::numeric_limits<double>::infinity();
-  for (int tip = 0; tip < n_tip; ++tip) { h = std::max(h, depth[tip]); low = std::min(low, depth[tip]); }
-  if (!std::isfinite(h) || h <= 0.0 || (h - low) / h > std::sqrt(std::numeric_limits<double>::epsilon())) return 1.0;
-  double bound = std::numeric_limits<double>::infinity();
-  for (int tip = 0; tip < n_tip; ++tip) {
-    const double pd = depth[parent[tip] - 1];
-    if (pd > 0.0) bound = std::min(bound, depth[tip] / pd);
-  }
-  return std::isfinite(bound) && bound > 0.0 ? bound : 1.0;
-}
 double finite_mean(const std::vector<double>& x) {
   long double sum = 0.0L;
   for (double v : x) sum += v;
@@ -236,8 +222,13 @@ Rcpp::List heterogeneity_scan_cpp(const Rcpp::List& plan,
   Rcpp::List data(n_clade);
   Rcpp::List delta_details(method == "Delta" ? n_clade : 0);
   Rcpp::List delta_contexts(method == "Delta" && keep_cores ? n_clade : 0);
-  // Keep the namespace unloaded on complete-data scans. RObject protects the
-  // callback once the first missing-data group actually needs ape's pruning.
+  const Rcpp::RObject label_attribute = X.attr("state_labels");
+  const bool count_states = (method == "D" || method == "Delta") && !label_attribute.isNULL();
+  const Rcpp::List state_labels = count_states ? Rcpp::List(label_attribute) : Rcpp::List(0);
+  if (count_states && state_labels.size() != p) Rcpp::stop("invalid clade state labels");
+  const int first_state = method == "D" ? 0 : 1;
+  Rcpp::List state_counts(count_states ? nrow : 0);
+  // RObject protects the callback when the first missing-data group needs it.
   Rcpp::RObject keep_tip;
   Rcpp::RObject canonicalize;
   struct Group { std::vector<int> keep, columns; };
@@ -253,28 +244,56 @@ Rcpp::List heterogeneity_scan_cpp(const Rcpp::List& plan,
     const int nt = tip_ids.size();
     const Rcpp::CharacterVector labels = tree["tip.label"];
     if (labels.size() != nt) Rcpp::stop("inconsistent clade labels/tips");
-    for (int tip : tip_ids)
+    std::vector<int> tip_rows;
+    tip_rows.reserve(nt);
+    for (int tip : tip_ids) {
       if (tip < 1 || tip > X.nrow()) Rcpp::stop("clade tip outside data matrix");
+      tip_rows.push_back(tip - 1);
+    }
     std::vector<Group> groups;
     std::unordered_map<std::string, int> masks;
     std::vector<int> eligible;
+    std::string mask((static_cast<std::size_t>(nt) + 7) / 8, '\0');
+    std::vector<int> keep;
+    keep.reserve(nt);
     for (int j = 0; j < p; ++j) {
-      std::string mask((nt + 7) / 8, '\0');
-      std::vector<int> keep;
+      const int row = i * p + j;
+      std::fill(mask.begin(), mask.end(), '\0');
+      keep.clear();
+      const double* column = X.begin() + static_cast<std::size_t>(j) * X.nrow();
+      int* counts = nullptr;
+      R_xlen_t n_state = 0;
+      if (count_states) {
+        const Rcpp::CharacterVector alphabet = state_labels[j];
+        n_state = alphabet.size();
+        Rcpp::IntegerVector cells(n_state);
+        cells.attr("names") = alphabet;
+        state_counts[row] = cells;
+        counts = cells.begin();
+      }
       bool invalid = false;
       for (int tip = 0; tip < nt; ++tip) {
-        const double value = X(tip_ids[tip] - 1, j);
-        if (!std::isnan(value)) { keep.push_back(tip); mask[tip / 8] |= static_cast<char>(1U << (tip % 8)); }
+        const double value = column[tip_rows[tip]];
+        if (!std::isnan(value)) {
+          keep.push_back(tip);
+          mask[tip / 8] |= static_cast<char>(1U << (tip % 8));
+          if (counts && value >= first_state && value < first_state + n_state)
+            ++counts[static_cast<R_xlen_t>(value) - first_state];
+        }
         if (!std::isfinite(value) && !R_IsNA(value)) invalid = true;
       }
-      const int row = i * p + j; n_obs[row] = keep.size();
+      n_obs[row] = keep.size();
+      if (invalid) {
+        status[row] = "invalid_trait";
+        message[row] = "trait contains non-finite values other than NA";
+        continue;
+      }
       if (n_obs[row] < min_tips) continue;
       eligible.push_back(j);
-      if (invalid) { status[row] = "invalid_trait"; message[row] = "trait contains non-finite values other than NA"; continue; }
       status[row] = "ok"; message[row] = NA_STRING;
       const auto found = masks.find(mask);
       if (found == masks.end()) {
-        masks.emplace(mask, groups.size()); groups.push_back(Group{std::move(keep), std::vector<int>(1, j)});
+        masks.emplace(mask, groups.size()); groups.push_back(Group{keep, std::vector<int>(1, j)});
       } else groups[found->second].columns.push_back(j);
     }
     if (eligible.empty()) continue;
@@ -283,10 +302,6 @@ Rcpp::List heterogeneity_scan_cpp(const Rcpp::List& plan,
     if (edge.ncol() != 2 || length.size() != edge.nrow()) Rcpp::stop("inconsistent crown edges/lengths");
     for (int e = 0; e < edge.nrow(); ++e)
       if (length[e] == 0.0 && (method != "lambda" || edge(e, 1) <= nt)) blocked[i] = true;
-    if (blocked[i]) {
-      for (int j : eligible) { status[i * p + j] = "invalid_subtree"; message[i * p + j] = NA_STRING; }
-      continue;
-    }
     const bool retain_core = keep_cores && method != "Delta";
     Rcpp::List local_cores(retain_core ? p : 0);
     Rcpp::List local_data(retain_core ? p : 0);
@@ -296,16 +311,50 @@ Rcpp::List heterogeneity_scan_cpp(const Rcpp::List& plan,
     Rcpp::List delta_columns(method == "Delta" ? groups.size() : 0);
     Rcpp::List delta_rows(method == "Delta" && keep_cores ? groups.size() : 0);
     int delta_group_index = 0;
-    try {
-      for (const Group& g : groups) {
+    const auto fail_group = [&](const std::vector<int>& columns, const Rcpp::String& reason) {
+      for (int j : columns) {
+        const int row = i * p + j;
+        if (status[row] != "ok") continue;
+        estimate[row] = signal_p[row] = NA_REAL;
+        status[row] = "invalid_subtree";
+        message[row] = reason;
+      }
+    };
+    for (const Group& g : groups) {
+      try {
         Rcpp::List local_tree = tree;
-        if (static_cast<int>(g.keep.size()) != nt) {
-          if (keep_tip.isNULL()) keep_tip = Rcpp::Environment::namespace_env("ape")["keep.tip"];
+        const bool pruned = static_cast<int>(g.keep.size()) != nt;
+        if (!pruned && blocked[i]) {
+          fail_group(g.columns, NA_STRING);
+          continue;
+        }
+        if (pruned) {
+          if (keep_tip.isNULL()) keep_tip =
+            Rcpp::Environment::namespace_env("fastphylosig")[".heterogeneity_keep_tip"];
           Rcpp::CharacterVector keep_labels(g.keep.size());
           for (std::size_t k = 0; k < g.keep.size(); ++k) keep_labels[k] = labels[g.keep[k]];
-          local_tree = Rcpp::Function(keep_tip)(tree, keep_labels);
+          const Rcpp::RObject subset = Rcpp::Function(keep_tip)(tree, keep_labels);
+          if (TYPEOF(subset) == STRSXP) Rcpp::stop(Rcpp::as<std::string>(subset));
+          local_tree = Rcpp::List(subset);
         }
         const Rcpp::CharacterVector retained = local_tree["tip.label"];
+        if (pruned && blocked[i]) {
+          const Rcpp::IntegerMatrix local_edge = local_tree["edge"];
+          const Rcpp::NumericVector local_length = local_tree["edge.length"];
+          if (local_edge.ncol() != 2 || local_length.size() != local_edge.nrow())
+            Rcpp::stop("inconsistent retained crown edges/lengths");
+          bool invalid = false;
+          for (int e = 0; e < local_edge.nrow(); ++e) {
+            if (local_length[e] == 0.0 && (method != "lambda" || local_edge(e, 1) <= retained.size())) {
+              invalid = true;
+              break;
+            }
+          }
+          if (invalid) {
+            fail_group(g.columns, "The retained crown has a zero-length branch incompatible with this method; see check_tree().");
+            continue;
+          }
+        }
         Rcpp::NumericMatrix local(retained.size(), g.columns.size());
         // keep.tip retains original tip order; verify rather than assume it.
         if (retained.size() != static_cast<int>(g.keep.size())) Rcpp::stop("unexpected retained clade tips");
@@ -314,7 +363,7 @@ Rcpp::List heterogeneity_scan_cpp(const Rcpp::List& plan,
         }
         for (std::size_t k = 0; k < g.columns.size(); ++k)
           for (int tip = 0; tip < retained.size(); ++tip)
-            local(tip, k) = X(tip_ids[g.keep[tip]] - 1, g.columns[k]);
+            local(tip, k) = X(tip_rows[g.keep[tip]], g.columns[k]);
         if (method == "Delta") {
           delta_trees[delta_group_index] = local_tree;
           delta_data[delta_group_index] = local;
@@ -329,14 +378,19 @@ Rcpp::List heterogeneity_scan_cpp(const Rcpp::List& plan,
         }
         const Rcpp::List compiled = compile_tree_cpp(local_tree["edge"], local_tree["edge.length"], Rcpp::wrap(retained.size()));
         Rcpp::List fit;
-        if (method == "K") fit = fast_k_tree_batch_cpp(compiled, local, 64);
+        if (method == "K") fit = fast_k_tree_batch_cpp(compiled, local, 64, false);
         else if (method == "lambda") {
-          Rcpp::NumericVector bound(1, lambda_bound(compiled));
-          fit = fast_lambda_tree_optimize_cpp(compiled, local, bound, signal_test, false, 101, 64, 1, 0.0001220703125);
+          fit = fast_lambda_tree_optimize_cpp(compiled, local, R_NilValue, signal_test, false, 101, 64, 1, 0.0001220703125);
         }
         const Rcpp::NumericVector values = method == "D" ? Rcpp::NumericVector(g.columns.size(), NA_REAL) : Rcpp::as<Rcpp::NumericVector>(fit[method == "K" ? "K" : "lambda"]);
         Rcpp::LogicalVector valid;
         Rcpp::CharacterVector notes;
+        bool binary = true;
+        if (method == "D") {
+          const Rcpp::IntegerVector ptr = compiled["child_ptr"];
+          for (int node = local.nrow(); node + 1 < ptr.size(); ++node)
+            binary = binary && ptr[node + 1] - ptr[node] == 2;
+        }
         if (method == "lambda") { valid = fit["valid"]; notes = fit["status"]; }
         const Rcpp::NumericVector probabilities = method == "lambda" && signal_test ?
           Rcpp::as<Rcpp::NumericVector>(fit["P"]) : Rcpp::NumericVector(0);
@@ -354,21 +408,35 @@ Rcpp::List heterogeneity_scan_cpp(const Rcpp::List& plan,
               if (local(tip, k) != 0.0 && local(tip, k) != 1.0) Rcpp::stop("D requires binary states coded as 0/1");
               ones += local(tip, k) == 1.0;
             }
-            const Rcpp::IntegerVector ptr = compiled["child_ptr"];
-            bool binary = true;
-            for (int node = local.nrow(); node + 1 < ptr.size(); ++node)
-              binary = binary && ptr[node + 1] - ptr[node] == 2;
             if (!binary) { status[row] = "invalid_subtree"; message[row] = "D heterogeneity requires bifurcating crowns; resolve polytomies explicitly"; }
             else if (ones == 0 || ones == local.nrow()) { status[row] = "undefined"; message[row] = "D is undefined for a single-state crown"; }
           }
           if ((method == "K" && !std::isfinite(values[k])) || (method == "lambda" && !valid[k])) {
-            status[row] = "undefined";
+            const Rcpp::String reason = method == "lambda" ? Rcpp::String(notes[k]) : Rcpp::String("undefined");
+            status[row] = reason == "unidentifiable" || reason == "unbounded_likelihood" ||
+              reason == "unrepresentable_lambda_bound" ? reason : Rcpp::String("undefined");
             message[row] = method == "K" ? Rcpp::String("K is undefined for a constant or numerically degenerate trait") : Rcpp::String(notes[k]);
+            if (reason == "unidentifiable") message[row] = "The crown covariance is independent of lambda.";
+            if (reason == "unbounded_likelihood") message[row] = "The profile likelihood diverges at the singular upper boundary.";
+            if (reason == "unrepresentable_lambda_bound") message[row] = "The crown's lambda search bound exceeds double range.";
           }
         }
+      } catch (const Rcpp::internal::InterruptedException&) {
+        throw;
+      } catch (const std::exception& e) {
+        fail_group(g.columns, e.what());
       }
-      if (method == "Delta") {
+    }
+    if (method == "Delta" && delta_group_index > 0) {
+      try {
         Rcpp::Function batch = Rcpp::Environment::namespace_env("fastphylosig")[".heterogeneity_delta_batch"];
+        if (delta_group_index < delta_trees.size()) {
+          const Rcpp::Range ready(0, delta_group_index - 1);
+          delta_trees = Rcpp::List(delta_trees[ready]);
+          delta_data = Rcpp::List(delta_data[ready]);
+          delta_columns = Rcpp::List(delta_columns[ready]);
+          if (keep_cores) delta_rows = Rcpp::List(delta_rows[ready]);
+        }
         const Rcpp::List fit = batch(delta_trees, delta_data, delta_columns, delta_control, p,
           keep_cores ? Rcpp::RObject(delta_rows) : Rcpp::RObject(R_NilValue));
         const Rcpp::NumericVector values = fit["estimate"];
@@ -376,15 +444,16 @@ Rcpp::List heterogeneity_scan_cpp(const Rcpp::List& plan,
         const Rcpp::List details = fit["details"];
         for (const Group& g : groups) for (int j : g.columns) {
           const int row = i*p+j;
+          if (status[row] != "ok") continue;
           estimate[row] = values[j]; status[row] = statuses[j];
           message[row] = messages[j]; local_delta[j] = details[j];
         }
         if (keep_cores) delta_contexts[i] = fit["contexts"];
+      } catch (const Rcpp::internal::InterruptedException&) {
+        throw;
+      } catch (const std::exception& e) {
+        fail_group(eligible, e.what());
       }
-    } catch (const Rcpp::internal::InterruptedException&) {
-      throw;
-    } catch (const std::exception& e) {
-      for (int j : eligible) { const int row = i * p + j; estimate[row] = signal_p[row] = NA_REAL; status[row] = "invalid_subtree"; message[row] = e.what(); }
     }
     if (retain_core) { cores[i] = local_cores; data[i] = local_data; }
     if (method == "Delta") delta_details[i] = local_delta;
@@ -393,7 +462,7 @@ Rcpp::List heterogeneity_scan_cpp(const Rcpp::List& plan,
     Rcpp::_["status"] = status, Rcpp::_["message"] = message,
     Rcpp::_["blocked"] = blocked, Rcpp::_["cores"] = cores, Rcpp::_["data"] = data,
     Rcpp::_["delta_details"] = delta_details, Rcpp::_["delta_contexts"] = delta_contexts,
-    Rcpp::_["P_signal"] = signal_p);
+    Rcpp::_["P_signal"] = signal_p, Rcpp::_["state_counts"] = state_counts);
 }
 
 // Local K tests reuse the scan's exact NA groups and the production bounded-

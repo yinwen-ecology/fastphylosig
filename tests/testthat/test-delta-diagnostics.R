@@ -278,3 +278,31 @@ test_that("Delta MCMC warning summary only considers finite estimates", {
   expect_false(summary$by_trait$warning[[4L]])
   expect_true(is.na(summary$by_trait$reason[[4L]]))
 })
+.capture_delta_small_sample <- function(expr) {
+  messages <- character()
+  result <- withCallingHandlers(expr, warning = function(w) {
+    if (startsWith(conditionMessage(w), "Delta retained")) {
+      messages <<- c(messages, conditionMessage(w))
+    }
+    invokeRestart("muffleWarning")
+  })
+  list(result = result, messages = messages)
+}
+
+test_that("Delta small-sample diagnostics report unavailable estimates accurately", {
+  tree <- ape::stree(8L, "balanced")
+  tree$edge.length <- rep(1, nrow(tree$edge))
+  x <- stats::setNames(rep("A", 8L), tree$tip.label)
+  none <- .capture_delta_small_sample(fast_delta(tree, x, progress = FALSE))
+  expect_length(none$messages, 1L)
+  expect_match(none$messages, "These traits produced no estimate", fixed = TRUE)
+  expect_true(is.na(none$result$delta))
+
+  mixed <- cbind(available = rep(c("A", "A", "B", "B"), 2L), unavailable = x)
+  set.seed(121)
+  some <- .capture_delta_small_sample(fast_delta(tree, mixed, mcmc_sim = 100L,
+    burn = 10L, thin = 3L, progress = FALSE))
+  expect_length(some$messages, 1L)
+  expect_match(some$messages, "1 of these traits returned an estimate", fixed = TRUE)
+  expect_identical(is.finite(some$result$estimate), c(TRUE, FALSE))
+})

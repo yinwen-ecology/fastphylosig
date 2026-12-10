@@ -1,6 +1,10 @@
 # Read-only tree preflight ----------------------------------------------------
 
-.tree_check_select <- function(check, signal, prepared = FALSE) {
+.tree_conventional_rooted <- function(tree, root_degree) {
+  !is.null(tree[["root.edge"]]) || isTRUE(root_degree <= 2L)
+}
+
+.tree_check_select <- function(check, signal, prepared = FALSE, tree = NULL) {
   if (!is.list(check) || is.null(check$ready_by_signal) ||
       is.null(check$tree_summary) || is.null(check$issues)) {
     stop("invalid cached tree inspection.", call. = FALSE)
@@ -9,6 +13,14 @@
   if (!length(signal) || any(!signal %in% names(check$ready_by_signal))) {
     stop("cached tree inspection does not contain the requested signal.",
          call. = FALSE)
+  }
+  summary <- check$tree_summary
+  if (!is.null(tree) && isTRUE(summary$structural_rooted) &&
+      !identical(.tree_conventional_rooted(tree, summary$root_degree),
+                 summary$conventional_rooted)) {
+    # Refresh older inspections or a changed root marker without discarding
+    # reusable geometric and numerical data.
+    check <- .inspect_tree_core(tree, signal = signal)
   }
   ready_by_signal <- check$ready_by_signal[signal]
   issues <- check$issues
@@ -89,7 +101,7 @@
   if (inherits(tree, "fastphylosig_tree") && is.list(tree) &&
       is.list(tree$inspection)) {
     .validate_prepared_context(tree)
-    return(.tree_check_select(tree$inspection, selected, prepared = TRUE))
+    return(.tree_check_select(tree$inspection, selected, prepared = TRUE, tree = tree$tree))
   }
 
   severity_levels <- c("INFO", "WARNING", "ERROR", "USER_ACTION_REQUIRED")
@@ -212,8 +224,7 @@
   edge <- if (is.list(phy)) phy$edge else NULL
   edge_matrix <- is.matrix(edge) && length(dim(edge)) == 2L &&
     ncol(edge) == 2L && nrow(edge) >= 1L
-  edge_numeric <- edge_matrix &&
-    (is.numeric(edge) || is.integer(edge))
+  edge_numeric <- edge_matrix && is.numeric(edge) && !is.complex(edge)
   edge_values <- if (edge_numeric) {
     suppressWarnings(as.numeric(edge))
   } else {
@@ -221,36 +232,44 @@
   }
   edge_integer <- edge_numeric && length(edge_values) > 0L &&
     all(is.finite(edge_values)) &&
-    all(edge_values == floor(edge_values))
+    all(edge_values == floor(edge_values)) &&
+    all(edge_values >= 1 & edge_values <= .Machine$integer.max)
   if (!edge_matrix) {
     add_global("missing_edge", "ERROR",
                "tree must contain a two-column edge matrix.")
   } else if (!edge_numeric || !edge_integer) {
     add_global("invalid_edge", "ERROR",
-               "tree edge node numbers must be finite integers.")
+               "tree edge node numbers must be positive integers within the R integer range.")
   }
 
   declared_nnode <- if (is.list(phy)) phy$Nnode else NULL
   declared_nnode_ok <- is.numeric(declared_nnode) &&
+    !is.complex(declared_nnode) &&
     length(declared_nnode) == 1L && is.finite(declared_nnode) &&
-    declared_nnode == floor(declared_nnode) && declared_nnode >= 1
+    declared_nnode == floor(declared_nnode) && declared_nnode >= 1 &&
+    declared_nnode <= .Machine$integer.max
   if (!declared_nnode_ok) {
     add_global(
       "invalid_nnode", "ERROR",
-      "Nnode must be one finite non-negative integer consistent with edge."
+      "Nnode must be one positive integer consistent with edge."
     )
   }
   declared_nnode_value <- if (declared_nnode_ok) as.integer(declared_nnode)
     else NA_integer_
 
-  n_total <- if (edge_integer && length(edge_values)) {
-    max(c(n_tip, edge_values), na.rm = TRUE)
-  } else if (declared_nnode_ok) {
-    n_tip + declared_nnode_value
-  } else {
-    n_tip
+  n_total <- n_tip
+  sparse_internal <- NULL
+  if (edge_integer) {
+    n_total <- max(n_tip, edge_values)
+    if (n_total > as.double(nrow(edge)) + 1) {
+      # Valid raw trees can use sparse internal IDs. Compact only the
+      # working indices so storage scales with the tree, not with max(ID).
+      is_internal <- edge_values > n_tip
+      sparse_internal <- sort(unique(edge_values[is_internal]), method = "radix")
+      edge_values[is_internal] <- n_tip + match(edge_values[is_internal], sparse_internal)
+      n_total <- n_tip + length(sparse_internal)
+    }
   }
-  if (!is.finite(n_total) || n_total < n_tip) n_total <- n_tip
   n_total <- as.integer(n_total)
   inferred_nnode <- max(0L, n_total - n_tip)
   if (declared_nnode_ok && declared_nnode_value != inferred_nnode) {
@@ -368,7 +387,7 @@
   edge_length <- if (is.list(phy)) phy$edge.length else NULL
   branch_present <- !is.null(edge_length)
   branch_numeric <- branch_present &&
-    (is.numeric(edge_length) || is.integer(edge_length))
+    is.numeric(edge_length) && !is.complex(edge_length) && is.null(dim(edge_length))
   branch_values <- if (branch_numeric) suppressWarnings(as.numeric(edge_length))
     else numeric()
   branch_length_ok <- branch_numeric && edge_matrix &&
@@ -406,8 +425,7 @@
     zero_internal <- sum(branch_values[!terminal_edge] == 0)
     positive <- branch_values[branch_values > 0]
     if (length(positive)) {
-      near_zero_threshold <- sqrt(.Machine$double.eps) *
-        max(1, max(branch_values))
+      near_zero_threshold <- sqrt(.Machine$double.eps) * max(branch_values)
       near_zero <- sum(branch_values > 0 & branch_values <= near_zero_threshold)
     }
   }
@@ -456,19 +474,15 @@
     all(is.finite(tip_distance))
   root_height <- if (finite_tip_distance) max(tip_distance) else NA_real_
   ultrametric <- if (finite_tip_distance) {
-    tol <- 1e-8 * max(1, abs(root_height))
-    max(tip_distance) - min(tip_distance) <= tol
+    (root_height - min(tip_distance)) <= 1e-8 * root_height
   } else {
     NA
   }
   structural_rooted <- isTRUE(topology_basic)
-  # ape's rooted convention is represented by a degree-two structural root.
-  # This keeps a rooted tree with a non-root polytomy rooted, while exposing a
-  # root degree-three encoding (the usual unrooted representation) as
-  # conventional_unrooted.  The structural root is still retained for the
-  # K/lambda/D compatibility paths.
+  # ape recognizes an explicit root stem or a root with at most two children.
+  # Use the structural root's degree so source numbering does not affect this.
   conventional_rooted <- structural_rooted && n_tip >= 2L &&
-    identical(root_degree, 2L)
+    .tree_conventional_rooted(phy, root_degree)
   conventional_unrooted <- structural_rooted && !conventional_rooted
 
   # Conventional rootedness is useful to callers familiar with ape, but root
@@ -532,8 +546,11 @@
     add_for("lambda_nonpositive_tip_height", "ERROR", "lambda",
             "lambda requires a positive root-to-tip variance for every tip.")
   }
-  if (isTRUE(structural_rooted) && is.finite(root) && n_tip >= 2L &&
-      root != n_tip + 1L) {
+  source_root <- if (is.finite(root) && !is.null(sparse_internal)) {
+    as.integer(sparse_internal[[root - n_tip]])
+  } else root
+  if (isTRUE(structural_rooted) && is.finite(source_root) && n_tip >= 2L &&
+      (source_root != n_tip + 1L || !is.null(sparse_internal))) {
     # The D C++ traversal and ape's canonical pruning order use n_tip + 1 as
     # the root node.  K/lambda kernels use the explicit structural root.
     add_for("d_requires_canonical_root", "ERROR", "D",
@@ -643,7 +660,7 @@
     rooted = isTRUE(conventional_rooted),
     conventional_rooted = isTRUE(conventional_rooted),
     structural_rooted = isTRUE(structural_rooted),
-    root = if (is.finite(root)) root else NA_integer_,
+    root = source_root,
     root_degree = root_degree,
     topology_valid = isTRUE(topology_basic),
     connected = isTRUE(connected),

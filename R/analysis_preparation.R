@@ -141,6 +141,9 @@
 
 .as_named_trait_table <- function(x, tree, verbose = TRUE,
                                   input_name = "x", vector_name = "x") {
+  if (!is.null(dim(x)) && length(dim(x)) != 2L) {
+    stop(input_name, " must be a vector, matrix, or data.frame.", call. = FALSE)
+  }
   input_names <- if (is.null(dim(x))) names(x) else rownames(x)
   named_input <- .has_species_names(x)
   if (!is.null(input_names) && anyDuplicated(input_names)) {
@@ -187,11 +190,55 @@
   out
 }
 
+.validate_trait_columns <- function(table) {
+  if (!ncol(table)) stop("data must contain at least one trait column.", call. = FALSE)
+  valid <- vapply(table, function(x) is.atomic(x) && is.null(dim(x)), logical(1L))
+  if (any(!valid)) {
+    stop("Provide one atomic value per species in each trait column. Invalid columns: ",
+         paste(names(table)[!valid], collapse = ", "), ".", call. = FALSE)
+  }
+}
+
+.trait_has_nonfinite <- function(x, matched = NULL) {
+  if (!is.numeric(x) && !is.complex(x)) return(FALSE)
+  invalid <- is.infinite(x) | is.nan(x)
+  any(if (is.null(matched)) invalid else invalid & matched)
+}
+
+.trait_present <- function(x) {
+  present <- !is.na(x)
+  if (is.factor(x)) {
+    missing_level <- match(NA_character_, levels(x), nomatch = 0L)
+    if (missing_level > 0L) present <- present & !(as.integer(x) %in% missing_level)
+  }
+  present
+}
+
+.trait_present_matrix <- function(table) {
+  present <- matrix(FALSE, nrow(table), ncol(table), dimnames = dimnames(table))
+  for (j in seq_len(ncol(table))) present[, j] <- .trait_present(table[[j]])
+  present
+}
+
+.trait_factor <- function(x) {
+  if ((!is.double(x) && !is.complex(x)) || !is.null(dim(x)) ||
+      (is.object(x) && !identical(class(x), "AsIs"))) return(factor(x))
+  if (is.object(x)) x <- unclass(x)
+  states <- sort(unique(x), na.last = NA)
+  labels <- as.character(states)
+  # Numeric state identity must survive the conversion to display labels.
+  if (anyDuplicated(labels)) labels <- if (is.complex(states)) {
+    sprintf("%.17g%+.17gi", Re(states), Im(states))
+  } else sprintf("%.17g", states)
+  structure(match(x, states), levels = labels, class = "factor", names = names(x))
+}
+
 .analysis_data_table <- function(data, tree, data_kind = NULL) {
   if (is.null(data)) stop("data must be supplied.", call. = FALSE)
   out <- .as_named_trait_table(
     data, tree, verbose = FALSE, input_name = "data", vector_name = "value"
   )
+  .validate_trait_columns(out)
   if (!is.null(data_kind)) {
     key <- tolower(as.character(data_kind[[1L]]))
     if (!key %in% c("raw", "prepared", "continuous", "numeric", "trait",
@@ -244,7 +291,7 @@
     working_tree <- ctx$tree
     tree_processing$original_fingerprint <- ctx$fingerprint
     checked <- if (is.list(ctx$inspection)) {
-      .tree_check_select(ctx$inspection, signal, prepared = TRUE)
+      .tree_check_select(ctx$inspection, signal, prepared = TRUE, tree = working_tree)
     } else {
       .inspect_tree_core(ctx, signal = signal)
     }
@@ -317,8 +364,7 @@
   }
 
   matched_data <- matched$data
-  present <- if (ncol(matched_data)) !is.na(as.matrix(matched_data)) else
-    matrix(logical(), nrow = nrow(matched_data), ncol = 0L)
+  present <- .trait_present_matrix(matched_data)
   na_patterns <- .analysis_na_groups(present)
   groups <- vector("list", na_patterns$n_group)
   checked_subsets <- new.env(parent = emptyenv())
@@ -380,7 +426,6 @@
         columns = cols,
         keep = keep,
         retained = length(keep),
-        data = if (length(cols)) matched_data[keep, cols, drop = FALSE] else matched_data[keep, , drop = FALSE],
         group = subset$group,
         check = check,
         kernel_ready = length(keep) >= 2L && isTRUE(check$ready_by_signal[[signal]])

@@ -28,6 +28,43 @@
   heterogeneity_nuisance_prepare_cpp(z$core,z$x,index,g,tail,model=="ER")
 }
 
+test_that("native calibration validates workspace types and node IDs", {
+  z <- .nuisance_fixture()
+  index <- .fast_ace_rate_index("ER", 3L)$rate_index
+  action <- function(core) heterogeneity_mk_prepare_cpp(core, index, .2)
+  set.seed(846L)
+  seed <- .Random.seed
+
+  invalid <- z
+  invalid$core$root <- NA_integer_
+  expect_error(action(invalid$core), "invalid common Mk simulation workspace")
+  expect_error(.nuisance_pointer(invalid), "invalid nuisance tree")
+  invalid <- z
+  id <- z$core$preorder[[2L]]
+  invalid$core$parent[id] <- id
+  expect_error(action(invalid$core), "invalid Mk branch/parent")
+  expect_error(.nuisance_pointer(invalid), "invalid nuisance parent")
+  invalid <- z
+  invalid$core$preorder[2L] <- NA_integer_
+  expect_error(action(invalid$core), "invalid Mk preorder")
+  expect_error(.nuisance_pointer(invalid), "invalid nuisance preorder")
+
+  mk <- action(z$core)
+  nuisance <- .nuisance_pointer(z)
+  on.exit({
+    heterogeneity_mk_release_cpp(mk)
+    heterogeneity_nuisance_release_cpp(nuisance)
+  })
+  class(mk) <- "fastphylosig_nuisance_workspace"
+  class(nuisance) <- "fastphylosig_mk_workspace"
+  expect_error(heterogeneity_nuisance_release_cpp(mk), "invalid nuisance workspace")
+  expect_error(heterogeneity_mk_simulate_cpp(nuisance, 1L), "invalid common Mk workspace")
+  expect_error(heterogeneity_mk_release_cpp(nuisance), "invalid common Mk workspace")
+  expect_error(heterogeneity_mk_loglik_bounds_cpp(nuisance, z$core, z$x),
+               "invalid common Mk workspace")
+  expect_identical(.Random.seed, seed)
+})
+
 test_that("ER and ARD interval likelihoods contain independent pruning", {
   skip_if_not_installed("expm")
   set.seed(880)
@@ -93,6 +130,27 @@ test_that("proposal density uses the sampler and missing-tip marginalization", {
   expect_true(all(mixture[,1]<=expected+1e-12))
   expect_true(all(mixture[,2]>=expected-1e-12))
   expect_identical(.Random.seed,seed)
+})
+
+test_that("common Mk handles ill-conditioned multistate eigenvectors", {
+  skip_if_not_installed("expm")
+  k <- 6L
+  tr <- ape::read.tree(text = "((a:.1,b:.3):.5,(c:.2,d:1):.8);")
+  x <- t(as.matrix(expand.grid(rep(list(seq_len(k)), 4L))))
+  storage.mode(x) <- "integer"
+  z <- list(core = compile_tree_cpp(tr$edge, tr$edge.length, 4L), x = x)
+  Q <- matrix(0, k, k)
+  Q[cbind(seq_len(k - 1L), seq.int(2L, k))] <- 1 + 0.01 * seq_len(k - 1L)
+  index <- .fast_ace_rate_index("ARD", k)$rate_index
+  rates <- numeric(max(index))
+  rates[index[index > 0L]] <- Q[index > 0L]
+  diag(Q) <- -rowSums(Q)
+  ptr <- heterogeneity_mk_prepare_cpp(z$core, index, rates)
+  on.exit(heterogeneity_mk_release_cpp(ptr))
+
+  expected <- exp(.nuisance_oracle(z, Q))
+  probabilities <- exp(heterogeneity_mk_loglik_bounds_cpp(ptr, z$core, z$x))
+  expect_lt(max(abs(rowMeans(probabilities) - expected)), 1e-12)
 })
 
 test_that("corrected importance ranks and continuous covers are conservative", {

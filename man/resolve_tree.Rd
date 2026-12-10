@@ -34,7 +34,10 @@ branches, or drop tips. Remaining blocking conditions produce an explicit
 \details{
 After every representation or rooting change the tree is checked again. A
 successful result is idempotent: resolving it again does not change its
-topology, tip labels, or branch-length paths.
+topology, tip labels, or branch-length paths. Explicit outgroup rooting is
+verified by comparing the same weighted edges from a common root. For a
+\code{simmap} tree, state histories follow their edges and reverse order
+when an edge changes direction.
 }
 \seealso{\code{check_tree}, \code{prepare_tree}}
 \examples{

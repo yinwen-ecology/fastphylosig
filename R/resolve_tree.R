@@ -50,19 +50,27 @@ resolve_tree <- function(tree, signal, outgroup = NULL) {
     changes <- c(changes, "representation normalized (edge order/node numbering)")
     checked <- check_tree(current, signal = signal)
   } else {
+    # Even unchanged canonical rows may carry a stale ape traversal marker.
+    attr(current, "order") <- NULL
     checked <- original
   }
 
   # Root only in response to a method-specific blocking root issue and only
   # with an explicit, validated outgroup.  resolve.root = FALSE is important:
   # it avoids silently resolving an existing root polytomy.
-  if (.resolve_tree_requires_root(checked, signal)) {
+  if ("delta_requires_conventional_root" %in% checked$issues$code) {
     if (is.null(outgroup)) {
       .resolve_tree_fail(checked, signal,
                          "an explicit outgroup is required to root this tree")
     }
+    # The V2 normalization clears ape's order marker even when the edge
+    # matrix was already canonical. A stale marker can mislead ape::root().
+    current <- normalized
+    mapped <- inherits(current, "simmap")
+    root_input <- current
+    if (mapped) class(root_input) <- "phylo"
     rooted <- tryCatch(
-      ape::root(current, outgroup = outgroup, resolve.root = FALSE),
+      ape::root(root_input, outgroup = outgroup, resolve.root = FALSE),
       error = function(e) e
     )
     if (inherits(rooted, "error")) {
@@ -79,18 +87,23 @@ resolve_tree <- function(tree, signal, outgroup = NULL) {
       stop("resolve_tree() rooting did not return a phylo object.",
            call. = FALSE)
     }
-    if (!.resolve_tree_patristic_equal(current, rooted)) {
-      stop(
-        paste0(
-          "resolve_tree() refused a rooting operation that changed tip-to-tip ",
-          "distances or branch-length totals. USER_ACTION_REQUIRED."
-        ),
-        call. = FALSE
-      )
+    candidate <- .safe_canonicalize_core(rooted)
+    checked <- check_tree(candidate, signal = signal)
+    if (.resolve_tree_ready(checked, signal)) {
+      mapping <- .resolve_tree_edge_mapping(current, candidate)
+      if (is.null(mapping)) {
+        stop(
+          paste0(
+            "resolve_tree() refused a rooting operation that changed topology, ",
+            "tip IDs, or branch lengths. USER_ACTION_REQUIRED."
+          ),
+          call. = FALSE
+        )
+      }
+      if (mapped) candidate <- .resolve_tree_restore_maps(current, candidate, mapping)
     }
-    current <- .safe_canonicalize_core(rooted)
+    current <- candidate
     changes <- c(changes, "rooted using explicit outgroup")
-    checked <- check_tree(current, signal = signal)
   }
 
   final_ready <- .resolve_tree_ready(checked, signal)
@@ -174,40 +187,6 @@ resolve_tree <- function(tree, signal, outgroup = NULL) {
   FALSE
 }
 
-.resolve_tree_issue_table <- function(check) {
-  issues <- check$issues
-  if (!is.data.frame(issues) || !nrow(issues)) return(NULL)
-  if (!"severity" %in% names(issues)) issues$severity <- "ERROR"
-  if (!"code" %in% names(issues)) issues$code <- ""
-  if (!"message" %in% names(issues)) issues$message <- ""
-  if (!"check" %in% names(issues)) issues$check <- "tree"
-  if (!"problem" %in% names(issues)) issues$problem <- issues$message
-  if (!"action" %in% names(issues)) issues$action <- "repair the tree and re-run check_tree()"
-  if (!"auto_fixable" %in% names(issues)) issues$auto_fixable <- FALSE
-  issues
-}
-
-.resolve_tree_requires_root <- function(check, signal) {
-  issues <- .resolve_tree_issue_table(check)
-  if (is.null(issues)) return(FALSE)
-  severe <- toupper(as.character(issues$severity)) %in%
-    c("ERROR", "USER_ACTION_REQUIRED")
-  text <- paste(as.character(issues$code), as.character(issues$message))
-  root_issue <- severe & grepl("root|unroot|rooted", text, ignore.case = TRUE)
-  if (!any(root_issue)) return(FALSE)
-  # A root issue for another signal should not trigger a mutation.  The
-  # check_tree contract normally filters issues by selected signal, but this
-  # guard also handles callers returning a multi-signal issue table.
-  if ("signal" %in% names(issues)) {
-    issue_signal <- as.character(issues$signal)
-    issue_signal <- issue_signal[!is.na(issue_signal) & nzchar(issue_signal)]
-    if (length(issue_signal) && !any(tolower(issue_signal) == tolower(signal))) {
-      return(FALSE)
-    }
-  }
-  TRUE
-}
-
 .resolve_tree_fail <- function(check, signal, reason) {
   stop(.format_actionable_condition(
     check = check, signal = signal, prefix = "resolve_tree() cannot produce a ready tree",
@@ -229,25 +208,69 @@ resolve_tree <- function(tree, signal, outgroup = NULL) {
   same_edge && same_length && same_tips && same_nodes
 }
 
-.resolve_tree_patristic_equal <- function(x, y, tolerance = 1e-8) {
-  if (is.null(x$edge.length) || is.null(y$edge.length)) return(TRUE)
-  # ape::cophenetic.phylo is the relevant invariant for rerooting: it compares
-  # all tip-to-tip paths while allowing edge rows and node ids to change.
-  dx <- tryCatch(ape::cophenetic.phylo(x), error = function(e) NULL)
-  dy <- tryCatch(ape::cophenetic.phylo(y), error = function(e) NULL)
-  if (is.null(dx) || is.null(dy) || !identical(sort(rownames(dx)), sort(rownames(dy)))) {
-    return(FALSE)
+.resolve_tree_anchor_signature <- function(tree) {
+  graph <- .v2_build_graph(tree)
+  # Use the neighbour of tip 1 as a shared root. Reversing its path to
+  # the old root preserves every undirected edge, including unary nodes.
+  node <- graph$parent_for_child[[1L]]
+  flipped <- logical(nrow(graph$fields$edge))
+  if (node != graph$root_idx) {
+    rows <- integer(graph$fields$n_node)
+    used <- 0L
+    while (node != graph$root_idx) {
+      used <- used + 1L
+      rows[[used]] <- graph$edge_row_for_child[[node]]
+      node <- graph$parent_for_child[[node]]
+    }
+    rows <- rows[seq_len(used)]
+    flipped[rows] <- TRUE
+    fields <- graph$fields
+    edge <- fields$edge
+    edge[rows, ] <- edge[rows, 2:1, drop = FALSE]
+    graph <- canonical_tree_graph_cpp(
+      edge, fields$edge_length, fields$n_tip, fields$n_node, graph$tip_order
+    )
   }
-  dy <- dy[rownames(dx), colnames(dx), drop = FALSE]
-  ok_dist <- isTRUE(all.equal(unname(dx), unname(dy),
-                              tolerance = tolerance, check.attributes = FALSE))
-  total_x <- sum(as.numeric(x$edge.length)) +
-    if (is.null(x$root.edge)) 0 else sum(as.numeric(x$root.edge))
-  total_y <- sum(as.numeric(y$edge.length)) +
-    if (is.null(y$root.edge)) 0 else sum(as.numeric(y$root.edge))
-  ok_total <- isTRUE(all.equal(total_x, total_y,
-                               tolerance = tolerance, check.attributes = FALSE))
-  ok_dist && ok_total
+  children <- graph$canonical_postorder[graph$canonical_postorder != graph$root_idx]
+  rows <- graph$edge_row_for_child[children]
+  edge <- list(parent = graph$canonical_id[graph$parent_for_child[children]],
+               child = graph$canonical_id[children], length = graph$edge_len_by_child[children])
+  list(edge = edge, row = rows, flipped = flipped[rows])
+}
+
+.resolve_tree_edge_mapping <- function(x, y) {
+  if (!identical(unname(x$tip.label), unname(y$tip.label)) ||
+      !identical(as.numeric(x$root.edge %||% 0), as.numeric(y$root.edge %||% 0))) {
+    return(NULL)
+  }
+  tryCatch({
+    from <- .resolve_tree_anchor_signature(x)
+    to <- .resolve_tree_anchor_signature(y)
+    if (!identical(from$edge, to$edge)) return(NULL)
+    order <- order(to$row, method = "radix")
+    list(row = from$row[order], reversed = xor(from$flipped, to$flipped)[order])
+  }, error = function(e) NULL)
+}
+
+.resolve_tree_restore_maps <- function(source, target, mapping) {
+  rows <- mapping$row
+  reversed <- mapping$reversed
+  if (is.list(source$maps) && length(source$maps) == length(rows)) {
+    target$maps <- source$maps[rows]
+    target$maps[reversed] <- lapply(target$maps[reversed], rev)
+  }
+  if (is.matrix(source$mapped.edge) && nrow(source$mapped.edge) == length(rows)) {
+    target$mapped.edge <- source$mapped.edge[rows, , drop = FALSE]
+    if (identical(rownames(source$mapped.edge), paste(source$edge[, 1L], source$edge[, 2L], sep = ","))) {
+      rownames(target$mapped.edge) <- paste(target$edge[, 1L], target$edge[, 2L], sep = ",")
+    }
+  }
+  if (is.matrix(source$node.states) && identical(dim(source$node.states), c(length(rows), 2L))) {
+    target$node.states <- source$node.states[rows, , drop = FALSE]
+    target$node.states[reversed, ] <- target$node.states[reversed, 2:1, drop = FALSE]
+  }
+  class(target) <- class(source)
+  target
 }
 
 #' @export

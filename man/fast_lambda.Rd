@@ -21,8 +21,9 @@ The \code{data} spelling is an alias for \code{x}; supply only one spelling.}
 \item{ncores}{Accepted for API compatibility. The current fixed-lambda and
 optimization kernels run serially; increasing this value does not enable
 parallel lambda evaluation.}
-\item{lambda_profile}{Whether to store a lambda likelihood profile. The
-default stores it for vector input and skips it for batch input.}
+\item{lambda_profile}{Set \code{TRUE} to store a lambda likelihood profile
+or \code{FALSE} to skip it. The default \code{NULL} stores it for vector input
+and skips it for batch input.}
 \item{lambda_profile_points}{Number of regular profile grid points (at least
 5). The fitted lambda, and lambda 1 when allowed by the tree, are inserted in
 addition to the regular grid. The optimizer search knots, including
@@ -52,6 +53,16 @@ returns one row per trait. Results include timing metadata and a small
 \code{workflow} attribute. Per-trait \code{status} and
 \code{message}/\code{note} fields distinguish valid fits from invalid,
 insufficient, or undefined trait-level results.
+\code{"unidentifiable"} marks trees whose covariance is independent of
+lambda. \code{"unbounded_likelihood"} marks a divergent likelihood at the
+singular upper boundary. In both cases the estimate, LR test and confidence
+set are unavailable.
+\code{"unrepresentable_lambda_bound"} marks trees whose geometric search
+bound exceeds double range. Estimates, tests and profiles are unavailable
+for those fits.
+For a finite peak extremely close to a singular boundary, the reported
+estimate can round to the boundary. The likelihood and LR statistic use the
+fit before rounding the estimate.
 For extreme finite trait scales, the fitted variance may overflow to
 \code{Inf} or underflow to zero while lambda and log likelihood remain
 valid. The \code{message}/\code{note} field records this variance-range

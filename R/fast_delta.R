@@ -52,15 +52,16 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
     stop("fast_delta does not use se; use proposal_sd for the MCMC proposal.",
          call. = FALSE)
   }
-  if (test && (!is.numeric(nsim) || length(nsim) != 1L ||
-      !is.finite(nsim) || nsim < 1 || nsim != floor(nsim))) {
-    stop("nsim must be a positive integer when test = TRUE.", call. = FALSE)
+  if (test && (!is.numeric(nsim) || is.complex(nsim) || length(nsim) != 1L ||
+      !is.finite(nsim) || nsim < 1 || nsim > .Machine$integer.max ||
+      nsim != floor(nsim))) {
+    stop("nsim must be a positive integer when test = TRUE and within the R integer range.", call. = FALSE)
   }
   if (test) nsim <- as.integer(nsim)
-  mcmc_args <- c(mcmc_sim = mcmc_sim, thin = thin, burn = burn)
-  if (!is.numeric(mcmc_args) || any(lengths(list(mcmc_sim, thin, burn)) != 1L) ||
-      any(!is.finite(mcmc_args)) || any(mcmc_args != floor(mcmc_args))) {
-    stop("mcmc_sim, thin, and burn must be finite integers.", call. = FALSE)
+  valid_integer <- function(x) is.numeric(x) && !is.complex(x) && length(x) == 1L &&
+    is.finite(x) && abs(x) <= .Machine$integer.max && x == floor(x)
+  if (!all(vapply(list(mcmc_sim, thin, burn), valid_integer, logical(1)))) {
+    stop("mcmc_sim, thin, and burn must be finite integers in the R integer range.", call. = FALSE)
   }
   mcmc_sim <- as.integer(mcmc_sim)
   thin <- as.integer(thin)
@@ -172,12 +173,29 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
   requested_permutations <- requested_simulations
   successful_permutations <- successful_simulations
   notes <- rep(NA_character_, ncol(X0))
-  nonfinite_trait <- vapply(X0, function(z) {
-    is.numeric(z) && any(is.infinite(z) | is.nan(z))
-  }, logical(1))
+  status <- rep("failed", ncol(X0))
+  nonfinite_trait <- vapply(X0, .trait_has_nonfinite, logical(1))
   if (any(nonfinite_trait)) {
     notes[nonfinite_trait] <-
       "trait contains non-finite values other than NA"
+    status[nonfinite_trait] <- "invalid_trait"
+  }
+  if (test && !is.null(permutations)) {
+    permutations <- as.matrix(permutations)
+    width <- ncol(permutations)
+    permutations <- .permutation_matrix(permutations, n = width, nsim = nsim)
+    # Check all estimable masks before fitting anything. Automatic draws
+    # still occur after each observed fit, in the original RNG order.
+    for (group in analysis$groups) {
+      if (!isTRUE(group$kernel_ready) || length(group$keep) == width) next
+      cols <- group$columns[!nonfinite_trait[group$columns]]
+      informative <- vapply(cols, function(j) {
+        nlevels(.trait_factor(X0[[j]][group$keep])) >= 2L
+      }, logical(1L))
+      if (any(informative)) {
+        stop("permutations must have one column per retained species.", call. = FALSE)
+      }
+    }
   }
   sim_list <- vector("list", ncol(X0))
   delta_cluster <- NULL
@@ -200,17 +218,14 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
   }
 
   for (j in seq_len(ncol(X0))) {
-    if (isTRUE(nonfinite_trait[[j]])) {
-      n_species[j] <- sum(!is.na(X0[[j]]))
-      n_removed_na[j] <- nrow(X0) - n_species[j]
-      next
-    }
     group_index <- group_id[[j]]
     keep <- mask_groups$keep[[group_index]]
     n_species[j] <- length(keep)
     n_removed_na[j] <- nrow(X0) - length(keep)
+    if (isTRUE(nonfinite_trait[[j]])) next
     if (n_species[j] < 2) {
       notes[j] <- "fewer than 2 non-NA matched species"
+      status[j] <- "insufficient_data"
       next
     }
 
@@ -235,15 +250,12 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
     }
     group_tree <- prepared_group$group$tree
     y <- X0[[j]][keep]
-    if (is.numeric(y) && any(!is.finite(y[!is.na(y)]))) {
-      notes[j] <- "trait contains non-finite values other than NA"
-      next
-    }
     names(y) <- rownames(X0)[keep]
-    y <- factor(y[group_tree$tip.label])
+    y <- .trait_factor(y[group_tree$tip.label])
     n_states[j] <- length(levels(y))
     if (n_states[j] < 2) {
       notes[j] <- "contains a single state"
+      status[j] <- "invalid_trait"
       next
     }
 
@@ -299,7 +311,6 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
       "Entropy roundoff repaired at %d node(s) (maximum correction %.3g)",
       calc$entropy_recovery$below+calc$entropy_recovery$above,
       calc$entropy_recovery$maximum_correction)
-    Delta_fast[j] <- calc$delta
     alpha_mean[j] <- calc$alpha_mean
     beta_mean[j] <- calc$beta_mean
     n_saved[j] <- calc$n_saved
@@ -309,6 +320,13 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
       0
     }
     successful_iterations[j] <- as.numeric(2 * mcmc_sim)
+    if (!is.finite(calc$delta) || calc$delta <= 0) {
+      calculation_flags[[j]]$calculation_failed <- TRUE
+      calculation_flags[[j]]$failure_stage <- "estimate"
+      notes[j] <- "Delta is non-positive or non-finite"
+      next
+    }
+    Delta_fast[j] <- calc$delta
 
     diag <- .delta_mcmc_diagnostics(calc)
     alpha_sd[j] <- diag$alpha_sd
@@ -326,10 +344,9 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
     diagnostics_note[j] <- diag$note
 
     if (test) {
-      perms <- .permutation_matrix(
-        permutations, n = length(y), nsim = nsim,
-        include_observed = FALSE
-      )
+      perms <- if (is.null(permutations)) {
+        .permutation_matrix(NULL, n = length(y), nsim = nsim)
+      } else permutations
       if (is.null(delta_cluster)) {
         if (ncores > 1L) {
           delta_cluster <- parallel::makeCluster(min(ncores, nsim))
@@ -352,14 +369,22 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
         # PSOCK already distributes full-tree fits across processes. Keep the
         # inner ACE exponent kernel serial to avoid nested CPU oversubscription.
         worker_workspace <- ace_workspace
-        if (!is.null(worker_workspace)) worker_workspace$fit_threads <- 1L
+        if (!is.null(worker_workspace)) {
+          worker_workspace$fit_threads <- 1L
+          worker_workspace$native_pool <- NULL
+        }
+        # Use the same static split as parLapply. Each worker receives only
+        # its rows and reuses a process-local native workspace within them.
+        chunks <- lapply(parallel::splitIndices(nrow(perms), length(delta_cluster)),
+                         function(i) perms[i, , drop = FALSE])
         sim_delta <- unlist(
-          parallel::parLapply(
-            delta_cluster, seq_len(nrow(perms)), .delta_permutation_worker,
-            y = y, perms = perms, tree = group_tree, lambda0 = lambda0,
+          parallel::clusterApply(
+            delta_cluster, chunks, .delta_permutation_chunk,
+            y = y, tree = group_tree, lambda0 = lambda0,
             proposal_sd = proposal_sd, mcmc_sim = mcmc_sim, thin = thin,
             burn = burn, entropy_code = entropy_code, model = model,
-            ace_engine = ace_engine, ace_workspace = worker_workspace
+            ace_engine = ace_engine, ace_workspace = worker_workspace,
+            cache_budget = if (is.null(ace_native_pool)) 0 else ace_native_pool$budget
           ),
           use.names = FALSE
         )
@@ -386,12 +411,7 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
   }
 
   .runtime_stage(.runtime, "Finalizing diagnostics...")
-  status <- rep("failed", ncol(X0))
   status[is.finite(Delta_fast)] <- "ok"
-  status[grepl("fewer than 2", notes, fixed = TRUE) %in% TRUE] <-
-    "insufficient_data"
-  status[grepl("single state|non-finite", notes, ignore.case = TRUE) %in% TRUE] <-
-    "invalid_trait"
   if (isTRUE(test)) {
     partial <- is.finite(Delta_fast) &
       (!is.finite(successful_simulations) |
@@ -424,6 +444,15 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
     )
   )
   if (length(small_retained)) {
+    n_estimates <- sum(is.finite(Delta_fast[small_retained]))
+    interpretation <- if (n_estimates == length(small_retained)) {
+      "Estimates are returned, but should be interpreted cautiously."
+    } else if (n_estimates) {
+      sprintf("%d of these traits returned an estimate. Interpret these estimates cautiously.",
+              n_estimates)
+    } else {
+      "These traits produced no estimate. See their messages for the reason."
+    }
     retained_detail <- paste(
       sprintf(
         "%s (n = %d)", colnames(X0)[small_retained],
@@ -435,11 +464,10 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
       sprintf(
         paste(
           "Delta retained 2 to 19 species after matching and trait-specific",
-          "NA pruning for %d trait%s: %s. Estimates are returned, but",
-          "should be interpreted cautiously."
+          "NA pruning for %d trait%s: %s. %s"
         ),
         length(small_retained), if (length(small_retained) == 1L) "" else "s",
-        retained_detail
+        retained_detail, interpretation
       ),
       call. = FALSE
     )
@@ -589,6 +617,7 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
   } else {
     0L
   }
+  requested_permutation_total <- if (test) sum(requested_simulations) else NA_integer_
   seed_summary <- seed_metadata_end
   seed_summary$start <- seed_metadata_start
   seed_summary$end <- seed_metadata_end
@@ -605,15 +634,13 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
     ),
     mcmc_sim_requested = as.integer(mcmc_sim),
     chains_requested = 2L,
-    saved_iterations_requested = as.numeric(2 * saved_per_chain_requested),
+    saved_iterations_requested = sum(n_saved_requested),
     saved_iterations_successful = successful_saved_total,
-    requested_iterations = as.numeric(2 * mcmc_sim),
-    successful_iterations = as.numeric(
-      2 * mcmc_sim * sum(is.finite(Delta_fast))
-    ),
-    requested_simulations = if (test) as.integer(nsim) else NA_integer_,
+    requested_iterations = sum(requested_iterations),
+    successful_iterations = sum(successful_iterations),
+    requested_simulations = requested_permutation_total,
     successful_simulations = successful_permutation_total,
-    requested_permutations = if (test) as.integer(nsim) else NA_integer_,
+    requested_permutations = requested_permutation_total,
     successful_permutations = successful_permutation_total,
     diagnostics_available = any(diagnostics_available)
   )
@@ -1098,6 +1125,16 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
   diag
 }
 
+.delta_permutation_chunk <- function(perms, ..., ace_workspace, cache_budget) {
+  if (!is.null(ace_workspace) && cache_budget > 0 && nrow(perms) > 1L) {
+    pool <- .fast_ace_native_pool(cache_budget)
+    ace_workspace$native_pool <- pool
+    on.exit(.fast_ace_pool_close(pool), add = TRUE)
+  }
+  vapply(seq_len(nrow(perms)), .delta_permutation_worker, numeric(1L),
+         perms = perms, ..., ace_workspace = ace_workspace)
+}
+
 .delta_permutation_worker <- function(i, y, perms, tree, lambda0, proposal_sd,
                                        mcmc_sim, thin, burn, entropy_code,
                                        model, ace_engine, ace_workspace = NULL,
@@ -1114,7 +1151,7 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
     ),
     error = function(e) e
   )
-  if (inherits(sim_calc, "error")) {
+  if (inherits(sim_calc, "error") || !is.finite(sim_calc$delta) || sim_calc$delta <= 0) {
     return(NA_real_)
   }
   sim_calc$delta
@@ -1126,6 +1163,9 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
   y <- y[tree$tip.label]
   flags <- .delta_calculation_flags()
   stage_error <- function(e, stage) {
+    if (inherits(e, "fastphylosig_ace_fit_error") && isTRUE(e$convergence != 0L)) {
+      flags$optimizer_warning <- TRUE
+    }
     flags$calculation_failed <- TRUE
     flags$failure_stage <- stage
     e$calculation_diagnostics <- flags
@@ -1133,13 +1173,22 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
   }
   ar <- tryCatch(withCallingHandlers(if (identical(ace_engine, "fast")) {
     if (is.null(ace_workspace)) {
-      fast_ace(
+      fit <- fast_ace(
         y, tree, type = "discrete", method = "ML", model = model,
         CI = TRUE, marginal = FALSE, progress = FALSE
-      )$lik.anc
+      )
+      probabilities <- fit$lik.anc
+      if (identical(model, "ER")) {
+        yf <- droplevels(.trait_factor(y))
+        state_order <- .fast_ace_state_order(as.integer(yf),
+          list(nl = nlevels(yf), tip_label = tree$tip.label))
+        probabilities <- probabilities[, state_order, drop = FALSE]
+        attr(probabilities, "rate_identification") <- fit$diagnostics$rate_identification
+      }
+      probabilities
     } else {
       .fast_ace_lik_anc_workspace(
-        y, ace_workspace, reuse_buffers = reuse_buffers
+        y, ace_workspace, reuse_buffers = reuse_buffers, for_delta = TRUE
       )
     }
   } else {
@@ -1157,6 +1206,7 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
       flags$numerical_recovery_evaluations <<- flags$numerical_recovery_evaluations + w$evaluations
     } else flags$other_warning <<- TRUE
   }), error = function(e) stage_error(e, "ACE"))
+  flags$rate_weakly_identified <- !is.null(attr(ar, "rate_identification", exact = TRUE))
   if (is.complex(ar)) {
     ar <- Re(ar)
   }
@@ -1183,7 +1233,7 @@ fast_delta <- function(tree, x = NULL, test = FALSE, nsim = 1000,
 .delta_calculation_flags <- function() {
   list(optimizer_warning = FALSE, numerical_recovery = FALSE,
     numerical_recovery_evaluations = 0, entropy_recovery = FALSE,
-    entropy_recovery_rows = 0L, other_warning = FALSE,
+    entropy_recovery_rows = 0L, other_warning = FALSE, rate_weakly_identified = FALSE,
     calculation_failed = FALSE, failure_stage = NA_character_)
 }
 

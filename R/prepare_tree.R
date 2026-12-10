@@ -8,7 +8,9 @@
 #' D/Delta/ACE-only workflows do not allocate a VCV matrix or factorization.
 #' Every external reuse validates the V2 context schema and exact protected
 #' snapshot of `tip.label`, `Nnode`, `edge`, and `edge.length` before cached or
-#' numerical work. V2 contexts support `saveRDS()`/`readRDS()` across sessions;
+#' numerical work. Added ape edge-order markers are rejected because the
+#' prepared edge order is managed by this package. V2 contexts support
+#' `saveRDS()`/`readRDS()` across sessions;
 #' older or unrecognized schemas must be prepared again.
 #'
 #' @param tree A rooted phylo object with finite, non-negative branch lengths.
@@ -119,6 +121,7 @@ prepare_tree <- function(tree, max_cached_subsets = 16L,
   )
   full$.last_access <- cache_meta$clock
   assign(full_key, full, structural_cache)
+  cache_meta$full_key <- full_key
 
   out <- list(
     context_schema_version = .context_schema_v2,
@@ -164,6 +167,10 @@ prepare_tree <- function(tree, max_cached_subsets = 16L,
   if (is.null(tree$edge.length)) {
     stop("tree must contain branch lengths.", call. = FALSE)
   }
+  if (!is.numeric(tree$edge.length) || is.complex(tree$edge.length) ||
+      !is.null(dim(tree$edge.length))) {
+    stop("tree branch lengths must be a numeric vector.", call. = FALSE)
+  }
   edge_length <- as.numeric(tree$edge.length)
   if (length(edge_length) != nrow(tree$edge) ||
       any(!is.finite(edge_length)) || any(edge_length < 0)) {
@@ -176,12 +183,13 @@ prepare_tree <- function(tree, max_cached_subsets = 16L,
   invisible(tree)
 }
 
-.tree_fingerprint <- function(tree, .canonical = FALSE, .fields = NULL) {
+.tree_fingerprint <- function(tree, .canonical = FALSE, .fields = NULL,
+                              .encoded = .v2_encode_tree_fields(.fields)) {
   if (!is.null(.fields)) {
     if (!isTRUE(.canonical) || !.v2_is_canonical_fields(.fields)) {
       .v2_abort("fingerprint fields are not a valid V2 canonical tree")
     }
-    return(.v2_canonical_fingerprint_fields(.fields))
+    return(.v2_canonical_fingerprint_fields(.fields, .encoded))
   }
   .tree_fingerprint_v2(
     tree,
@@ -212,11 +220,49 @@ prepare_tree <- function(tree, max_cached_subsets = 16L,
   identities <- attr(cache, "mask_key_index", exact = TRUE)
   index <- match(key, identities)
   if (is.na(index)) {
-    identities <- c(identities, key)
-    index <- length(identities)
+    index <- match(NA_character_, identities, nomatch = length(identities) + 1L)
+    identities[index] <- key
     attr(cache, "mask_key_index") <- identities
   }
   paste0("<mask-index:", index, ">")
+}
+
+# Both caches share aliases. Keep an identity as long as either cache can
+# still resolve it. Holes can be reused without renumbering retained entries.
+.mask_cache_drop_indices <- function(cache, indices) {
+  if (!length(indices)) return(invisible(NULL))
+  identities <- attr(cache, "mask_key_index", exact = TRUE)
+  identities[indices] <- NA_character_
+  retained <- which(!is.na(identities))
+  attr(cache, "mask_key_index") <- if (length(retained)) {
+    identities[seq_len(max(retained))]
+  } else NULL
+  invisible(NULL)
+}
+
+.mask_cache_release <- function(ctx, alias) {
+  if (!startsWith(alias, "<mask-index:")) return(invisible(NULL))
+  structural <- .structural_cache(ctx)
+  if (!exists(alias, structural, inherits = FALSE) &&
+      (is.null(ctx$numerical_cache) ||
+       !exists(alias, ctx$numerical_cache, inherits = FALSE))) {
+    .mask_cache_drop_indices(structural, as.integer(substring(alias, 13L, nchar(alias) - 1L)))
+  }
+}
+
+.mask_cache_prune_legacy <- function(ctx, structural) {
+  if (isTRUE(attr(structural, "mask_key_index_pruned", exact = TRUE)))
+    return(invisible(NULL))
+  aliases <- ls(structural, all.names = TRUE, sorted = FALSE)
+  if (!is.null(ctx$numerical_cache)) {
+    aliases <- c(aliases, ls(ctx$numerical_cache, all.names = TRUE, sorted = FALSE))
+  }
+  aliases <- aliases[startsWith(aliases, "<mask-index:")]
+  indices <- as.integer(substring(aliases, 13L, nchar(aliases) - 1L))
+  count <- length(attr(structural, "mask_key_index", exact = TRUE))
+  .mask_cache_drop_indices(structural, setdiff(seq_len(count), indices))
+  attr(structural, "mask_key_index_pruned") <- TRUE
+  invisible(NULL)
 }
 
 .prepare_tree_subset <- function(tree, need_lambda = FALSE,
@@ -224,12 +270,20 @@ prepare_tree <- function(tree, max_cached_subsets = 16L,
   need_matrix <- isTRUE(need_matrix) || isTRUE(need_lambda)
   C <- if (need_matrix) ape::vcv.phylo(tree) else NULL
   cholC <- if (need_matrix) tryCatch(chol(C), error = function(e) NULL) else NULL
-  d_tree <- ape::reorder.phylo(tree, "pruningwise")
-  edge <- matrix(as.integer(d_tree$edge), ncol = 2L)
-  edge_length <- as.numeric(d_tree$edge.length)
-  compiled_tree <- compile_tree_cpp(
-    edge = edge, edge_length = edge_length, n_tip = ape::Ntip(tree)
-  )
+  n_tip <- ape::Ntip(tree)
+  if (identical(class(tree), "phylo") && tree$Nnode > 1L &&
+      !identical(attr(tree, "order", exact = TRUE), "pruningwise")) {
+    native <- compile_pruned_tree_cpp(tree$edge, tree$edge.length, n_tip)
+    d_tree <- tree
+    d_tree$edge <- tree$edge[native$indices, , drop = FALSE]
+    d_tree$edge.length <- tree$edge.length[native$indices]
+    attr(d_tree, "order") <- "pruningwise"
+    compiled_tree <- native$compiled
+  } else {
+    d_tree <- ape::reorder.phylo(tree, "pruningwise")
+    compiled_tree <- compile_tree_cpp(d_tree$edge, d_tree$edge.length, n_tip)
+  }
+  d_tree <- .remove_canonical_tree_evidence(d_tree)
   out <- list(
     tree = tree,
     d_tree = d_tree,
@@ -237,9 +291,9 @@ prepare_tree <- function(tree, max_cached_subsets = 16L,
     C = C,
     chol = cholC,
     traceC = if (need_matrix) sum(diag(C)) else NA_real_,
-    edge = edge,
-    edge_length = edge_length,
-    n_tip = ape::Ntip(tree),
+    edge = matrix(as.integer(d_tree$edge), ncol = 2L),
+    edge_length = compiled_tree$edge_length,
+    n_tip = n_tip,
     lambda_spectral = NULL
   )
   if (isTRUE(need_lambda)) {
@@ -288,29 +342,100 @@ prepare_tree <- function(tree, max_cached_subsets = 16L,
     stop("structural cache entry is missing tree inspection evidence.",
          call. = FALSE)
   }
-  .tree_check_select(entry$inspection, signal, prepared = TRUE)
+  .tree_check_select(entry$inspection, signal, prepared = TRUE, tree = entry$tree)
+}
+
+.lambda_spectral_extreme_units <- function(d) {
+  min(d) < sqrt(.Machine$double.xmin) || max(d) > sqrt(.Machine$double.xmax)
 }
 
 .lambda_spectral_cache <- function(C) {
   d <- diag(C)
   if (any(!is.finite(d)) || any(d <= 0)) return(NULL)
-  scale <- sqrt(outer(d, d))
-  R <- C / scale
+  roots <- sqrt(d)
+  if (.lambda_spectral_extreme_units(d)) {
+    # Divide by the two square roots separately. Forming d[i] * d[j]
+    # first can give zero or infinity for a finite correlation matrix.
+    R <- t(t(C / roots) / roots)
+  } else {
+    R <- C / sqrt(outer(d, d))
+  }
   eig <- tryCatch(eigen(R, symmetric = TRUE), error = function(e) NULL)
   if (is.null(eig) || any(!is.finite(eig$values)) ||
       any(!is.finite(eig$vectors))) {
     return(NULL)
   }
-  list(
+  basis <- list(
     values = as.numeric(eig$values),
     vectors = eig$vectors,
-    inv_sqrt_diag = 1 / sqrt(d),
+    inv_sqrt_diag = 1 / roots,
     log_diag = sum(log(d))
   )
+  attr(basis, "stable_branch_scaling") <- TRUE
+  basis
+}
+
+.prune_simmap <- function(tree, drop) {
+  if (!requireNamespace("phytools", quietly = TRUE)) {
+    stop("Pruning a simmap tree requires the phytools package.", call. = FALSE)
+  }
+  subset <- ape::drop.tip(tree, drop)
+  if (is.null(tree$node.label)) return(subset)
+
+  # The simmap method updates branch maps but keeps the original node labels.
+  # Match internal nodes by canonical topology, since the two pruning methods
+  # can assign different tip and internal node numbers to the same crown.
+  class(tree) <- "phylo"
+  reference <- ape::drop.tip(tree, drop)
+  source <- .v2_build_graph(reference)
+  target <- .v2_build_graph(subset)
+  if (!identical(source$descriptor, target$descriptor)) {
+    stop("Cannot align internal node labels after pruning this simmap tree.", call. = FALSE)
+  }
+  canonical_internal <- function(graph) {
+    ids <- graph$fields$n_tip + seq_len(graph$fields$n_node)
+    graph$canonical_id[match(ids, graph$node_ids)]
+  }
+  subset$node.label <- reference$node.label[
+    match(canonical_internal(target), canonical_internal(source))
+  ]
+  subset
+}
+
+.prune_to_retained_tips <- function(tree, keep) {
+  if (length(keep) == length(tree$tip.label)) return(tree)
+  drop <- tree$tip.label[setdiff(seq_along(tree$tip.label), keep)]
+  subset <- if (inherits(tree, "simmap")) .prune_simmap(tree, drop) else ape::drop.tip(tree, drop)
+  .remove_canonical_tree_evidence(subset)
+}
+
+.remove_canonical_tree_evidence <- function(tree) {
+  # Mapping and topology descriptors refer to the original canonical edges
+  # and tips. A reordered or pruned copy must not carry those descriptors.
+  attr(tree, "fastphylosig_v2_contract") <- NULL
+  attr(tree, "fastphylosig_v2_metrics") <- NULL
+  attr(tree, "fastphylosig_canonicalization") <- NULL
+  tree
+}
+
+.prepared_full_tree <- function(ctx) {
+  cache <- .structural_cache(ctx)
+  key <- ctx$cache_meta$full_key
+  if (!is.null(key) && exists(key, cache, inherits = FALSE)) return(cache[[key]]$tree)
+  # Saved V2 contexts can predate the direct lookup. The full-tree entry
+  # is the only one whose size equals the number of original tips.
+  for (key in ls(cache, all.names = TRUE, sorted = FALSE)) {
+    entry <- cache[[key]]
+    if (identical(entry$n_tip, ctx$n_tip)) {
+      ctx$cache_meta$full_key <- key
+      return(entry$tree)
+    }
+  }
+  NULL
 }
 
 .prepared_tree_subset <- function(ctx, keep = NULL, need_lambda = FALSE,
-                                  need_matrix = TRUE) {
+                                  need_matrix = TRUE, current_annotations = FALSE) {
   if (!inherits(ctx, "fastphylosig_tree")) {
     ctx <- prepare_tree(ctx)
   } else {
@@ -325,14 +450,24 @@ prepare_tree <- function(tree, max_cached_subsets = 16L,
   }
   key <- .tree_mask_key(keep, ctx$n_tip)
   need_matrix <- isTRUE(need_matrix) || isTRUE(need_lambda)
+  pruned <- length(keep) < ctx$n_tip
+  simmap_subset <- pruned && inherits(ctx$tree, "simmap")
   structural_cache <- .structural_cache(ctx)
-  key <- .mask_cache_key(key, structural_cache)
+  if (nchar(key, type = "bytes") > 10000L) {
+    .mask_cache_prune_legacy(ctx, structural_cache)
+    key <- .mask_cache_key(key, structural_cache)
+    on.exit(.mask_cache_release(ctx, key), add = TRUE)
+  }
   cache_hit <- exists(key, structural_cache, inherits = FALSE)
   if (cache_hit) {
     out <- get(key, structural_cache, inherits = FALSE)
     .validate_structural_entry(out, ctx)
-    if (!.structural_evidence_matches(out, ctx, key, keep)) {
+    if ((pruned && simmap_subset != inherits(out$tree, "simmap")) ||
+        (simmap_subset && (!identical(out$simmap_prune_version, 2L) ||
+        (current_annotations && !isTRUE(out$simmap_annotations_from_original)))) ||
+        !.structural_evidence_matches(out, ctx, key, keep)) {
       rm(list = key, envir = structural_cache)
+      .cache_drop_payload(ctx, key)
       cache_hit <- FALSE
     }
   }
@@ -342,12 +477,7 @@ prepare_tree <- function(tree, max_cached_subsets = 16L,
     assign(key, out, structural_cache)
   } else {
     .cache_record(ctx, "misses")
-    drop <- setdiff(seq_len(ctx$n_tip), keep)
-    subset_tree <- if (length(drop)) {
-      ape::drop.tip(ctx$tree, ctx$tree$tip.label[drop])
-    } else {
-      ctx$tree
-    }
+    subset_tree <- .prune_to_retained_tips(ctx$tree, keep)
     out <- .prepare_tree_subset(
       subset_tree, need_lambda = FALSE, need_matrix = FALSE
     )
@@ -357,6 +487,10 @@ prepare_tree <- function(tree, max_cached_subsets = 16L,
       keep = keep,
       parent_fingerprint = ctx$fingerprint
     )
+    if (simmap_subset) {
+      out$simmap_prune_version <- 2L
+      out$simmap_annotations_from_original <- identical(ctx$tree, .prepared_full_tree(ctx))
+    }
     .validate_structural_entry(out, ctx)
     out$.last_access <- .cache_tick(ctx)
     max_entries <- if (is.null(ctx$max_cached_subsets)) 16L else
@@ -394,10 +528,20 @@ prepare_tree <- function(tree, max_cached_subsets = 16L,
     payload <- .prepare_numerical_payload(structural$tree, need_lambda)
     return(payload)
   }
-  if (exists(key, cache, inherits = FALSE)) {
-    payload <- get(key, cache, inherits = FALSE)
+  # Numerical entries can outlive their structural entries. Distinguish
+  # ordinary pruning from simmap pruning even when both retain the same order.
+  pruning_version <- if (structural$n_tip < ctx$n_tip) {
+    structural$simmap_prune_version %||% 0L
+  } else NULL
+  payload <- get0(key, envir = cache, inherits = FALSE)
+  if (!is.null(payload) &&
+      identical(payload$.prune_cache_version, pruning_version) &&
+      identical(rownames(payload$C), unname(structural$tree$tip.label))) {
     .cache_record(ctx, "hits")
-    if (isTRUE(need_lambda) && is.null(payload$lambda_spectral)) {
+    basis <- payload$lambda_spectral
+    if (isTRUE(need_lambda) && (is.null(basis) ||
+        (is.null(attr(basis, "stable_branch_scaling", exact = TRUE)) &&
+         .lambda_spectral_extreme_units(diag(payload$C))))) {
       payload$lambda_spectral <- .lambda_spectral_cache(payload$C)
       payload <- .cache_store_payload(ctx, key, payload)
     } else {
@@ -408,6 +552,7 @@ prepare_tree <- function(tree, max_cached_subsets = 16L,
   }
   .cache_record(ctx, "misses")
   payload <- .prepare_numerical_payload(structural$tree, need_lambda)
+  payload$.prune_cache_version <- pruning_version
   .cache_store_payload(ctx, key, payload)
 }
 
@@ -431,15 +576,20 @@ prepare_tree <- function(tree, max_cached_subsets = 16L,
   as.numeric(utils::object.size(payload[keep]))
 }
 
-.cache_store_payload <- function(ctx, key, payload) {
+.cache_drop_payload <- function(ctx, key) {
   cache <- ctx$numerical_cache
-  if (exists(key, cache, inherits = FALSE)) {
+  if (!is.null(cache) && exists(key, cache, inherits = FALSE)) {
     old <- get(key, cache, inherits = FALSE)
     ctx$cache_meta$bytes_used <- max(
       0, ctx$cache_meta$bytes_used - as.numeric(old$.bytes)
     )
     rm(list = key, envir = cache)
   }
+}
+
+.cache_store_payload <- function(ctx, key, payload) {
+  cache <- ctx$numerical_cache
+  .cache_drop_payload(ctx, key)
   payload$.bytes <- .payload_bytes(payload)
   payload$.last_access <- .cache_tick(ctx)
   budget <- ctx$cache_budget
@@ -453,11 +603,8 @@ prepare_tree <- function(tree, max_cached_subsets = 16L,
       as.numeric(get(z, cache, inherits = FALSE)$.last_access)
     }, numeric(1))
     victim <- keys[[which.min(last)]]
-    old <- get(victim, cache, inherits = FALSE)
-    ctx$cache_meta$bytes_used <- max(
-      0, ctx$cache_meta$bytes_used - as.numeric(old$.bytes)
-    )
-    rm(list = victim, envir = cache)
+    .cache_drop_payload(ctx, victim)
+    .mask_cache_release(ctx, victim)
     .cache_record(ctx, "evictions")
   }
   assign(key, payload, cache)
@@ -622,6 +769,12 @@ cache_info <- function(ctx) {
   }
   record <- .v2_context_record(ctx)
   .v2_validate_context_schema(ctx)
+  # A V2 tree has canonical edge order with no ape marker. A stale marker
+  # can make ape skip reordering before drop.tip() traverses the edges.
+  if (!is.null(attr(ctx$tree, "order", exact = TRUE))) {
+    stop("the prepared tree was modified after caching (edge order metadata); ",
+         "call prepare_tree(tree) again.", call. = FALSE)
+  }
   if (!is.raw(ctx$protected_snapshot) || !is.raw(ctx$fingerprint)) {
     stop(
       "invalid V2 prepared-tree evidence; call prepare_tree(tree) again.",

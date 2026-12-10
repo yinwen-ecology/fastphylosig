@@ -16,7 +16,8 @@ and data-frame results inherit from
 \code{c("fastphylosig_table", "fastphylosig_result", "data.frame")}.
 }
 \usage{
-\method{print}{fastphylosig_result}(x, ..., digits = getOption("digits"))
+\method{print}{fastphylosig_result}(x, ..., digits = getOption("digits"),
+  row.names = FALSE)
 \method{summary}{fastphylosig_result}(object, ...)
 \method{as.data.frame}{fastphylosig_result}(x, row.names = NULL,
   optional = FALSE, ...)
@@ -25,7 +26,8 @@ and data-frame results inherit from
 \item{x}{A scalar or table result returned by one of the fastphylosig
 calculation functions.}
 \item{object}{A result supplied to \code{summary()}.}
-\item{row.names}{Optional row names for the data-frame representation.}
+\item{row.names}{For \code{print()}, whether to display row names.
+For \code{as.data.frame()}, optional row names for the returned data frame.}
 \item{optional}{Logical flag accepted for compatibility with the base
 \code{as.data.frame()} generic.}
 \item{digits}{Number of significant digits used by \code{print()}.}
@@ -47,7 +49,8 @@ The no-test K scalar remains an atomic numeric with its legacy
 \code{phylosig} class. The display methods derive its estimate directly and
 do not coerce it to a list. Printing, summarising, and coercing results to a
 data frame use a compact canonical schema and omit retained simulation
-vectors.
+vectors. When columns are selected from a result table, printing and
+summarising retain the selected diagnostic fields.
 }
 \value{
 \code{print()} returns the input invisibly. \code{summary()} and

@@ -2,12 +2,13 @@
 \alias{fast_signal}
 \title{Unified fast phylogenetic signal dispatcher}
 \usage{
-fast_signal(tree, data = NULL, method = NULL, ..., x = NULL, X = NULL,
+fast_signal(tree = NULL, data = NULL, method = NULL, ..., x = NULL, X = NULL,
   prepared = NULL, trait_chunk = 64)
 }
 \arguments{
 \item{tree}{A \code{"phylo"} object or a context returned by
-\code{prepare_tree()}.}
+\code{prepare_tree()}. This argument may be omitted when \code{prepared}
+is supplied.}
 \item{x, data, X}{Named trait vector or trait matrix/data.frame. The
 \code{data} spelling is accepted by the unified dispatcher; \code{x} and
 \code{X} are retained as compatibility aliases. Matrix and data.frame row

@@ -43,6 +43,42 @@ test_that("ACE curvature guard handles singular inversion and invalid scaling", 
   expect_true(all(is.nan(se)))
 })
 
+test_that("ACE standard errors survive overflow in intermediate variances", {
+  h <- matrix(c(4, 1, 1, 3), 2L)
+  for (scale in c(1e-308, 1e-310, 1e307)) {
+    for (unit in c(1, 1e-100)) {
+      expected <- unit * sqrt(2 * diag(solve(h))) / sqrt(scale)
+      expect_silent(actual <- .fast_ace_rate_standard_errors(h * scale, 2L, unit))
+      expect_equal(actual / expected, c(1, 1), tolerance = 1e-12)
+    }
+  }
+  for (curvature in c(1e-308, 1e-310)) {
+    expected <- sqrt(2) / sqrt(curvature)
+    expect_silent(actual <- .fast_ace_rate_standard_errors(matrix(curvature, 1L), 1L))
+    expect_equal(actual / expected, 1, tolerance = 1e-12)
+  }
+})
+
+test_that("ACE never reports a failure-penalty objective as a likelihood", {
+  tree <- ape::stree(8L, "balanced")
+  tree$edge.length <- rep(1, nrow(tree$edge))
+  x <- stats::setNames(rep(LETTERS[1:4], 2L), tree$tip.label)
+  testthat::local_mocked_bindings(fast_ace_fit_deviance_cpp = function(...) 1e50)
+  for (ci in c(FALSE, TRUE)) {
+    expect_error(fast_ace(x, tree, model = "ARD", CI = ci, progress = FALSE),
+      "found no valid likelihood", class = "fastphylosig_ace_fit_error")
+  }
+  set.seed(42L)
+  before <- .Random.seed
+  z <- suppressWarnings(fast_delta(tree, x, model = "ARD", test = TRUE, nsim = 3L,
+    mcmc_sim = 20L, thin = 2L, burn = 5L, progress = FALSE))
+  expect_identical(z$status, "failed")
+  expect_identical(z$failure_stage, "ACE")
+  expect_identical(z$calculation_failed, TRUE)
+  expect_true(is.na(z$estimate) && is.na(z$P))
+  expect_identical(.Random.seed, before)
+})
+
 test_that("unavailable ACE standard errors do not change estimates or RNG", {
   set.seed(1941)
   tree <- ape::rtree(32L)

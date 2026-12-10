@@ -52,9 +52,10 @@ struct NuisanceWorkspace {
     patterns=Rcpp::IntegerMatrix(x.nrow(),representatives.size());
     observed=Rcpp::IntegerMatrix(x.nrow(),1);
     std::copy(x.begin(),x.begin()+x.nrow(),observed.begin());
-    for(size_t b=0;b<representatives.size();++b)
-      std::copy(x.begin()+representatives[b]*x.nrow(),x.begin()+(representatives[b]+1)*x.nrow(),
-        patterns.begin()+b*x.nrow());
+    for (size_t b = 0; b < representatives.size(); ++b) {
+      const auto offset = static_cast<R_xlen_t>(representatives[b]) * x.nrow();
+      std::copy_n(x.begin() + offset, x.nrow(), patterns.begin() + b * x.nrow());
+    }
     for(int i=0;i<tree.k;++i)for(int j=0;j<tree.k;++j)
       if(index(i,j)!=(i==j ? 0 : index(i,j)) || (i!=j &&
         (index(i,j)<1 || index(i,j)>(er ? 1 : 6))))Rcpp::stop("invalid nuisance rate index");
@@ -82,8 +83,13 @@ struct NuisanceWorkspace {
     }
   }
 };
+SEXP nuisance_workspace_tag() {
+  static const SEXP tag = Rf_install("fastphylosig_nuisance_workspace");
+  return tag;
+}
+
 NuisanceWorkspace& get_workspace(SEXP pointer) {
-  if(TYPEOF(pointer)!=EXTPTRSXP || !Rf_inherits(pointer,"fastphylosig_nuisance_workspace"))
+  if (TYPEOF(pointer) != EXTPTRSXP || R_ExternalPtrTag(pointer) != nuisance_workspace_tag())
     Rcpp::stop("invalid nuisance workspace");
   Rcpp::XPtr<NuisanceWorkspace> p(pointer);
   if(!p.get())Rcpp::stop("released nuisance workspace");
@@ -105,7 +111,7 @@ SEXP heterogeneity_nuisance_prepare_cpp(const Rcpp::List& core,
     const Rcpp::NumericMatrix& log_proposal,const Rcpp::LogicalVector& tail,
     const bool equal_rates) {
   Rcpp::XPtr<NuisanceWorkspace> p(new NuisanceWorkspace(core,patterns,rate_index,
-    log_proposal,tail,equal_rates),true);
+    log_proposal,tail,equal_rates),true,nuisance_workspace_tag());
   p.attr("class")="fastphylosig_nuisance_workspace";
   p.attr("bank_diagnostics")=Rcpp::List::create(
     Rcpp::_["upper_tail_count"]=p->n_tail,

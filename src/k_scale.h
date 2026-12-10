@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <vector>
+#include "numeric_utils.h"
 
 namespace fastphylosig {
 // Use exact binary scaling only outside the ordinary arithmetic range. This
@@ -20,17 +21,18 @@ int normalize_k_tree(Tree& tree) {
   for (double value : tree.branch) largest = std::max(largest, std::fabs(value));
   const int exponent = k_extreme_exponent(largest);
   if (exponent == 0) return 0;
-  // Do not silently erase a genuine positive edge in an exceptionally wide
-  // dynamic-range tree. Such a tree retains the original checked path.
+  // Keep raw units when rescaling would compromise short branches.
   for (double value : tree.branch)
-    if (value > 0 && !(std::scalbn(value, -exponent) > 0)) return 0;
+    if (!exact_normal_branch_scale(value, exponent)) return 0;
   for (double& value : tree.branch) value = std::scalbn(value, -exponent);
   for (double& value : tree.root_distance) value = std::scalbn(value, -exponent);
   return exponent;
 }
 inline Rcpp::NumericMatrix normalize_k_traits(const Rcpp::NumericMatrix& input,
-                                             std::vector<int>& exponents) {
+                                             std::vector<int>& exponents,
+                                             std::vector<double>* magnitudes = nullptr) {
   exponents.assign(input.ncol(), 0);
+  if (magnitudes) magnitudes->resize(input.ncol());
   bool changed = false;
   for (int j = 0; j < input.ncol(); ++j) {
     double largest = 0;
@@ -39,6 +41,7 @@ inline Rcpp::NumericMatrix normalize_k_traits(const Rcpp::NumericMatrix& input,
       if (!std::isfinite(value)) Rcpp::stop("X must contain only finite trait values.");
       largest = std::max(largest, std::fabs(value));
     }
+    if (magnitudes) (*magnitudes)[j] = largest;
     exponents[j] = k_extreme_exponent(largest);
     changed = changed || exponents[j] != 0;
   }

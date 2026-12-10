@@ -211,25 +211,32 @@ struct Tree {
   mutable std::vector<long long> exponent;
   Tree(const Rcpp::List& core,int states):k(states) {
     nt=Rcpp::as<int>(core["n_tip"]);nn=Rcpp::as<int>(core["n_total"]);
-    root=Rcpp::as<int>(core["root"])-1;
+    const int root_id=Rcpp::as<int>(core["root"]);
     pre=Rcpp::as<std::vector<int>>(core["preorder"]);
     parent=Rcpp::as<std::vector<int>>(core["parent"]);
     Rcpp::NumericVector branch=core["branch_length_by_node"];
-    if(k<2||k>8||nt<2||nn<=nt||root<0||root>=nn||int(pre.size())!=nn||
-       int(parent.size())!=nn||branch.size()!=nn||pre[0]!=root+1)
+    if(k<2||k>8||nt<2||nn<=nt||nn>std::numeric_limits<int>::max()/k||
+       root_id<=nt||root_id>nn||pre.size()!=static_cast<size_t>(nn)||
+       parent.size()!=pre.size()||branch.size()!=nn||pre[0]!=root_id)
       Rcpp::stop("invalid nuisance tree/state workspace");
+    root=root_id-1;
     children.resize(nn);length_id.assign(nn,-1);std::vector<bool> seen(nn,false);
     std::vector<int> sorted;
     for(int pos=0;pos<nn;++pos) {
-      int node=pre[pos]-1;
-      if(node<0||node>=nn||seen[node])Rcpp::stop("invalid nuisance preorder");
+      const int id=pre[pos];
+      if(id<1||id>nn||seen[id-1])Rcpp::stop("invalid nuisance preorder");
+      const int node=id-1;
+      const int p=parent[node];
+      if (!pos) {
+        if(p!=0)Rcpp::stop("invalid nuisance root");
+      } else {
+        if(p<=nt||p>nn||!seen[p-1])Rcpp::stop("invalid nuisance parent");
+        if(!(branch[node]>0)||!std::isfinite(branch[node]))
+          Rcpp::stop("nuisance tests require strictly positive finite branches");
+        total_length+=branch[node];
+        children[p-1].push_back(node);sorted.push_back(node);
+      }
       seen[node]=true;
-      if(!pos) { if(parent[node]!=0)Rcpp::stop("invalid nuisance root");continue; }
-      int p=parent[node]-1;
-      if(p<0||p>=nn||!seen[p]||!(branch[node]>0)||!std::isfinite(branch[node]))
-        Rcpp::stop("nuisance tests require strictly positive finite branches");
-      total_length+=branch[node];
-      children[p].push_back(node);sorted.push_back(node);
     }
     for(int node=0;node<nn;++node)
       if(children[node].size()!=static_cast<size_t>(node<nt ? 0 : 2))

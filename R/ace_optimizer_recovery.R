@@ -1,18 +1,23 @@
+# The C++ objectives use a finite penalty (1e50) when likelihood evaluation
+# fails. A candidate on that plateau is not a fitted likelihood.
+.fast_ace_valid_fit <- function(fit) {
+  !inherits(fit, "error") && is.finite(fit$objective) && fit$objective < 1e49 &&
+    all(is.finite(fit$par)) && all(fit$par >= 0)
+}
+
 # Deterministic recovery for an unfinished Delta ARD fit. All objectives share
 # the caller's existing C++ pointer; no new tree, random start or RNG scope.
 .fast_ace_recover_ard <- function(dev, first, recheck = FALSE) {
-  valid <- function(z) !inherits(z,"error") && is.finite(z$objective) &&
-    z$objective < 1e49 && all(is.finite(z$par)) && all(z$par >= 0)
-  if(first$convergence == 0L || !valid(first)) return(first)
+  if(first$convergence == 0L || !.fast_ace_valid_fit(first)) return(first)
   original <- first
   if(isTRUE(recheck)) {
     first$objective <- dev(first$par)
-    if(!valid(first))stop("ARD recovery has no numerically valid initial deviance.",call.=FALSE)
+    if(!.fast_ace_valid_fit(first))stop("ARD recovery has no numerically valid initial deviance.",call.=FALSE)
   }
   attempts <- list(list(label="baseline",fit=first,valid=TRUE))
   run <- function(start, label, solver) {
     z <- tryCatch(solver(start),error=identity)
-    attempts[[length(attempts)+1L]] <<- list(label=label,fit=z,valid=valid(z))
+    attempts[[length(attempts)+1L]] <<- list(label=label,fit=z,valid=.fast_ace_valid_fit(z))
   }
   run(first$par,"scaled_continuation",function(p) stats::nlminb(
     p,dev,lower=rep(0,length(p)),upper=rep(1e50,length(p)),

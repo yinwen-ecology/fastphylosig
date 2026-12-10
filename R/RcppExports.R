@@ -5,6 +5,10 @@ canonical_order_bytes_cpp <- function(keys) {
     .Call(`_fastphylosig_canonical_order_bytes_cpp`, keys)
 }
 
+canonical_label_payload_cpp <- function(keys) {
+    .Call(`_fastphylosig_canonical_label_payload_cpp`, keys)
+}
+
 canonical_tree_graph_cpp <- function(edge, edge_length, n_tip, n_node, tip_order) {
     .Call(`_fastphylosig_canonical_tree_graph_cpp`, edge, edge_length, n_tip, n_node, tip_order)
 }
@@ -49,8 +53,8 @@ lambda_loglik_spectral_projected_batch_cpp <- function(lambda, eigval, wproj, zp
     .Call(`_fastphylosig_lambda_loglik_spectral_projected_batch_cpp`, lambda, eigval, wproj, zproj, log_diag, n_threads)
 }
 
-phylo_d_sums_cpp <- function(states, edge, edge_length, n_tip, n_threads = 1L) {
-    .Call(`_fastphylosig_phylo_d_sums_cpp`, states, edge, edge_length, n_tip, n_threads)
+phylo_d_sums_cpp <- function(states, edge, edge_length, n_tip, n_threads = 1L, legacy_polytomy = TRUE) {
+    .Call(`_fastphylosig_phylo_d_sums_cpp`, states, edge, edge_length, n_tip, n_threads, legacy_polytomy)
 }
 
 brownian_threshold_cpp <- function(samples, prop_state1) {
@@ -213,8 +217,8 @@ k_strategy_cpp <- function(n_tip, n_trait, nsim, memory_budget_mb = 64.0, trait_
     .Call(`_fastphylosig_k_strategy_cpp`, n_tip, n_trait, nsim, memory_budget_mb, trait_chunk, n_total, n_threads)
 }
 
-fast_k_tree_batch_cpp <- function(compiled_tree, X, trait_chunk = 64L) {
-    .Call(`_fastphylosig_fast_k_tree_batch_cpp`, compiled_tree, X, trait_chunk)
+fast_k_tree_batch_cpp <- function(compiled_tree, X, trait_chunk = 64L, report_diagnostics = TRUE) {
+    .Call(`_fastphylosig_fast_k_tree_batch_cpp`, compiled_tree, X, trait_chunk, report_diagnostics)
 }
 
 heterogeneity_bm_k_cpp <- function(compiled_tree, nsim, simulation_chunk) {
@@ -239,6 +243,10 @@ group_na_masks_cpp <- function(present) {
 
 compile_tree_cpp <- function(edge, edge_length, n_tip) {
     .Call(`_fastphylosig_compile_tree_cpp`, edge, edge_length, n_tip)
+}
+
+compile_pruned_tree_cpp <- function(edge, edge_length, n_tip) {
+    .Call(`_fastphylosig_compile_pruned_tree_cpp`, edge, edge_length, n_tip)
 }
 
 tree_core_validate_cpp <- function(edge, edge_length, n_tip) {

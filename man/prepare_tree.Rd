@@ -35,10 +35,12 @@ The tree context does not alter the tree or raw trait data. Initial preparation
 stores a snapshot; later changes to the original \code{phylo} object do not
 update it. On reuse, a versioned exact protected snapshot covers the cached
 tree's tip labels, edge matrix, branch lengths, and \code{Nnode}. Changes to
-those fields inside the context are rejected before cache or numerical work,
-while \code{node.label} and other non-computational attributes are outside the
-integrity contract; \code{node.label} may be reordered when internal nodes are
-renumbered. V2 contexts can be saved with \code{saveRDS()} and reused
+those fields inside the context are rejected before cache or numerical work.
+Prepared trees use package-managed edge order, so adding an ape \code{order}
+attribute requires preparing the tree again. Non-computational annotations
+such as \code{node.label} may be edited, and node labels may be reordered
+when internal nodes are renumbered. V2 contexts can be saved with
+\code{saveRDS()} and reused
 after \code{readRDS()}; missing, legacy, or unknown context schemas must be
 rebuilt with \code{prepare_tree()}. Initial preparation stores only topology,
 tip mappings, and traversal data. Public production K and lambda use the

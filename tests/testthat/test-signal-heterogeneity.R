@@ -263,3 +263,53 @@ test_that("local zero branch diagnostics survive the direct kernel path", {
     }
   }
 })
+
+test_that("a zero branch only blocks the trait masks that retain it", {
+  tree <- ape::read.tree(text = "(((a:0,b:1):1,((c:.2,d:2):1,e:1):1):1,(f:1,g:1):1);")
+  node <- ape::getMRCA(tree, c("a", "e"))
+  x <- c(a = 0, b = 0, c = 1, d = 0, e = 1, f = 0, g = 1)
+  data <- cbind(complete = x, keeps_zero = replace(x, 4L, NA),
+    drops_zero = replace(x, 1L, NA))
+  for (method in c("K", "lambda", "D", "Delta")) {
+    run <- function(y) {
+      set.seed(7)
+      fit <- suppressWarnings(fast_hetero(tree, y, method, nodes = node, min_tips = 3L,
+        d_nsim = 97L, clade_test = TRUE, clade_nsim = 7L,
+        delta_control = list(model = "ER", mcmc_sim = 200L, thin = 5L, burn = 15L),
+        progress = FALSE))
+      list(rows = fit$clades, seed = .Random.seed)
+    }
+    alone <- run(data[, "drops_zero", drop = FALSE])
+    expect_identical(alone$rows$status, "ok")
+    expect_true(is.finite(alone$rows$estimate))
+    both <- run(data)
+    valid <- both$rows$trait == "drops_zero"
+    expect_identical(both$rows$status[!valid], rep("invalid_subtree", 2L))
+    expect_true(all(grepl("zero", both$rows$message[!valid])))
+    expect_identical(both$rows$estimate[valid], alone$rows$estimate)
+    expect_identical(both$rows$P_signal[valid], alone$rows$P_signal)
+    expect_identical(both$seed, alone$seed)
+  }
+})
+
+test_that("an R pruning error is isolated even when its mask is processed first", {
+  tree <- ape::read.tree(text = "(((a:1,b:1):1,((c:.2,d:2):1,e:1):1):1,(f:1,g:1):1);")
+  node <- ape::getMRCA(tree, c("a", "e"))
+  x <- c(a = 0, b = 0, c = 1, d = 0, e = 1, f = 0, g = 1)
+  data <- cbind(failed = replace(x, 4L, NA), good = replace(x, 1L, NA))
+  keep <- ape::keep.tip
+  testthat::local_mocked_bindings(keep.tip = function(phy, tip, ...) {
+    if ("a" %in% tip && !"d" %in% tip) stop("forced crown pruning error")
+    keep(phy, tip, ...)
+  }, .package = "ape")
+  run <- function(x) fast_hetero(tree, x, "K", nodes = node, min_tips = 3L,
+    progress = FALSE)$clades
+  expected <- run(data[, "good", drop = FALSE])$estimate
+  for (cols in list(1:2, 2:1)) {
+    result <- run(data[, cols])
+    bad <- result$trait == "failed"
+    expect_identical(result$status[bad], "invalid_subtree")
+    expect_identical(result$message[bad], "forced crown pruning error")
+    expect_identical(result$estimate[!bad], expected)
+  }
+})

@@ -88,3 +88,35 @@ test_that("Delta PSOCK removes namespace-bearing source references", {
   expect_identical(info$version,
                    as.character(getNamespaceVersion("fastphylosig")))
 })
+
+test_that("Delta worker chunks preserve fits and both PSOCK random streams", {
+  set.seed(7049L)
+  tree <- ape::rtree(18L)
+  y <- stats::setNames(factor(rep(letters[1:3], each = 6L)), tree$tip.label)
+  perms <- t(replicate(5L, sample.int(length(y))))
+  before <- .Random.seed
+  workspace <- .fast_ace_workspace(.fast_ace_tree_workspace(tree), "ARD", 3L)
+  workspace$fit_threads <- 1L
+  arguments <- list(y = y, tree = tree, lambda0 = .1, proposal_sd = .5,
+    mcmc_sim = 70L, thin = 5L, burn = 10L, entropy_code = 1L, model = "ARD",
+    ace_engine = "fast", ace_workspace = workspace)
+  cl <- parallel::makeCluster(2L)
+  on.exit(parallel::stopCluster(cl), add = TRUE)
+  .delta_initialize_cluster(cl)
+
+  worker_seeds <- function() parallel::clusterCall(cl, function() get(".Random.seed", .GlobalEnv))
+  parallel::clusterSetRNGStream(cl, 561L)
+  reference <- unlist(do.call(parallel::parLapply, c(list(cl, seq_len(nrow(perms)),
+    .delta_permutation_worker, perms = perms), arguments)), use.names = FALSE)
+  reference_seeds <- worker_seeds()
+  expect_true(all(is.finite(reference)))
+
+  parallel::clusterSetRNGStream(cl, 561L)
+  chunks <- lapply(parallel::splitIndices(nrow(perms), length(cl)),
+                   function(i) perms[i, , drop = FALSE])
+  actual <- unlist(do.call(parallel::clusterApply, c(list(cl, chunks,
+    .delta_permutation_chunk, cache_budget = 64 * 1024^2), arguments)), use.names = FALSE)
+  expect_identical(actual, reference)
+  expect_identical(worker_seeds(), reference_seeds)
+  expect_identical(.Random.seed, before)
+})

@@ -483,6 +483,8 @@
     message = get(c("message", "note", "diagnostics_note"), NA_character_),
     note = get(c("note", "diagnostics_note"), NA_character_)
   )
+  common$n_species <- get("n_species", NULL)
+  common$n_removed_na <- get("n_removed_na", NULL)
   if (identical(method, "K")) {
     common$p_value <- get(c("p_value", "P"))
     common$p_mcse <- get(c("p_mcse", "MCSE_P", "P_MCSE"))
@@ -493,6 +495,7 @@
     common$LR <- get(c("LR", "LR_fast"))
     common$p_value <- get(c("p_value", "P"))
   } else if (identical(method, "D")) {
+    common$p_method <- get("p_method", NA_character_)
     common$P_random <- get(c("P_random", "Pval1"))
     common$P_Brownian <- get(c("P_Brownian", "Pval0"))
     common$MCSE_P_random <- get(c("MCSE_P_random", "p_mcse_random"))
@@ -504,6 +507,8 @@
     common$n_sim_successful_brownian <- get(
       c("n_sim_successful_brownian", "nsim_successful_brownian")
     )
+    common$nsim_failed_random <- get("nsim_failed_random", NULL)
+    common$nsim_failed_brownian <- get("nsim_failed_brownian", NULL)
   } else if (identical(method, "Delta")) {
     common$p_value <- get(c("p_value", "P"))
     common$p_mcse <- get(c("p_mcse", "P_MCSE", "P_mcse", "MCSE_P"))
@@ -512,6 +517,12 @@
     common$ESS_beta <- get(c("ESS_beta", "ess_beta"))
     common$Rhat_alpha <- get(c("Rhat_alpha", "split_Rhat_alpha", "rhat_alpha"))
     common$Rhat_beta <- get(c("Rhat_beta", "split_Rhat_beta", "rhat_beta"))
+    common$ESS_Delta <- get("ESS_Delta")
+    common$split_Rhat_Delta <- get("split_Rhat_Delta")
+    for (field in .delta_rank_fields()) common[[field]] <- get(field)
+    common$diagnostics_available <- get("diagnostics_available", NA)
+    common$diagnostics_note <- get("diagnostics_note", NA_character_)
+    common$rate_weakly_identified <- get("rate_weakly_identified", NA)
     common$ESS <- get(c("ESS", "ess"))
     common$Rhat <- get(c("Rhat", "rhat"))
     common$n_sim_requested <- get(
@@ -530,19 +541,26 @@
 
 .result_compact_frame <- function(x, method) {
   out <- .result_display_row(x, method)
-  if (!is.data.frame(x)) return(out)
+  # Column selection can remove both method metadata and the common result
+  # columns. Keep the remaining fields when printing diagnostic projections.
+  if (!is.data.frame(x) || is.null(method) ||
+      !all(c("trait", "method", "estimate") %in% names(out))) return(out)
   wanted <- switch(method,
     K = c("trait", "method", "estimate", "p_value", "p_mcse",
           "n_sim_requested", "n_sim_successful", "n_species",
           "n_removed_na", "status", "message", "note"),
     lambda = c("trait", "method", "estimate", "logLik", "LR", "p_value",
                "n_species", "n_removed_na", "status", "message", "note"),
-    D = c("trait", "method", "estimate", "P_random", "P_Brownian",
+    D = c("trait", "method", "estimate", "P_random", "P_Brownian", "p_method",
           "MCSE_P_random", "MCSE_P_Brownian", "n_sim_requested",
+          "n_sim_successful_random", "n_sim_successful_brownian",
+          "nsim_failed_random", "nsim_failed_brownian",
           "n_species", "n_removed_na", "status", "message", "note"),
     Delta = c("trait", "method", "estimate", "p_value", "p_mcse",
               "estimate_mcse", "ess_alpha", "ess_beta", "rhat_alpha",
-              "rhat_beta", "n_sim_requested", "n_sim_successful",
+              "rhat_beta", "ESS_Delta", "split_Rhat_Delta", .delta_rank_fields(),
+              "diagnostics_available", "diagnostics_note", "rate_weakly_identified",
+              "n_sim_requested", "n_sim_successful",
               "n_species", "n_removed_na", "status", "message", "note"),
     names(out)
   )
@@ -550,12 +568,13 @@
 }
 
 #' @export
-print.fastphylosig_result <- function(x, ..., digits = getOption("digits")) {
+print.fastphylosig_result <- function(x, ..., digits = getOption("digits"),
+                                      row.names = FALSE) {
   method <- .result_method(x)
   if (is.null(method)) method <- attr(x, "result_method", exact = TRUE)
   out <- .result_compact_frame(x, method)
   cat(sprintf("fastphylosig %s result\n", method %||% "result"))
-  print.data.frame(out, ..., digits = digits, row.names = FALSE)
+  print.data.frame(out, ..., digits = digits, row.names = row.names)
   invisible(x)
 }
 
@@ -569,10 +588,11 @@ summary.fastphylosig_result <- function(object, ...) {
 }
 
 #' @export
-print.summary.fastphylosig_result <- function(x, ..., digits = getOption("digits")) {
+print.summary.fastphylosig_result <- function(x, ..., digits = getOption("digits"),
+                                              row.names = FALSE) {
   out <- x
   class(out) <- "data.frame"
-  print.data.frame(out, ..., digits = digits, row.names = FALSE)
+  print.data.frame(out, ..., digits = digits, row.names = row.names)
   invisible(x)
 }
 

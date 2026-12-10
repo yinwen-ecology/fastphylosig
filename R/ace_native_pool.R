@@ -1,6 +1,5 @@
 # Analysis-owned native scratch. No cache enters a prepared tree or result.
-.fast_ace_native_pool <- function() {
-  budget <- getOption("fastphylosig.ace_cache_bytes",64*1024^2)
+.fast_ace_native_pool <- function(budget = getOption("fastphylosig.ace_cache_bytes", 64 * 1024^2)) {
   if (!is.numeric(budget) || length(budget)!=1L || !is.finite(budget) || budget<0)
     stop("fastphylosig.ace_cache_bytes must be a finite non-negative number.",call.=FALSE)
   pool <- new.env(parent=emptyenv())

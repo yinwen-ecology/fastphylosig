@@ -2,7 +2,7 @@
 
 `fastphylosig` 是用于快速计算连续、二元和分类性状的系统发育信号的R包。由于使用了优化的C++内核，其速度比标准方法（phytools、caper等）要快最高达 23,591 倍（2000物种计算λ，和phytools比较，详见[中文性能介绍](https://yinwen-ecology.github.io/fastphylosig/index-zh.html#speed)），尤其适用于超过10000个tips的大型系统发育树。一般而言，只需要使用一行代码（统一入口函数 `fast_signal()`）即可进行系统发育信号分析；当你需要逐步检查树结构、调整特定方法参数或进行深度诊断时，再调用对应的专业函数。同时，对于大型系统发育树，本R包还提供了 `fast_hetero()` 函数用于分析内部的系统发育信号异质性（参阅[中文异质性介绍](https://yinwen-ecology.github.io/fastphylosig/index-zh.html#clade-signal)）。
 
-当前 GitHub 源码版本为 **0.3.6**，更新内容见 [NEWS](NEWS.md)。此前打包发布的 0.3.5 保留为历史版本。
+当前版本为 **0.3.7**。请查看[中文更新说明](RELEASE_NOTES_0.3.7_zh.md)，或访问 [GitHub Releases](https://github.com/yinwen-ecology/fastphylosig/releases) 下载源码包。
 
 ---
 
@@ -11,7 +11,7 @@
 从源码安装需要 C++ 编译工具链（如 Windows 下的 Rtools），并依赖 `ape`、`Rcpp` 和 `RcppArmadillo` 包。OpenMP 为可选的并行加速项。
 
 ```r
-# 安装当前 GitHub 源码（0.3.6）
+# 安装当前 GitHub 源码（0.3.7）
 install.packages(c("ape", "Rcpp", "RcppArmadillo", "remotes"))
 remotes::install_github("yinwen-ecology/fastphylosig")
 library(fastphylosig)
@@ -253,7 +253,7 @@ plot_signal(fit_delta)
    - 默认参数为：`test = FALSE`、`nsim = 1000`、`return_sim = test`、`mcmc_sim = 10000`、`thin = 10`、`burn = 100`、`model = "ARD"`。因此默认不计算置换 P 值，也不保存模拟零分布。
    - 物种匹配并剔除缺失值后，若某个性状仅剩 2~19 个有效物种，程序会发出批量警告；若有效物种少于 2 个，该性状将返回 `insufficient_data` 结果，若全局共享物种少于 2 个则直接整次报错。
 2. **D 的零模型与标准误**：
-   - D 同时报告随机零模型与布朗运动零模型的 P 值，以及基于有限次成功模拟计算的 Monte Carlo 标准误 `MCSE_P_random` 与 `MCSE_P_Brownian`（`test = FALSE` 时返回 `NA`）。
+   - D 同时报告随机零模型与布朗运动零模型的 P 值和 Monte Carlo 标准误（`MCSE_P_random`、`MCSE_P_Brownian`）。默认将并列值计入尾部，并使用 `(b + 1) / (B + 1)` 校正。需要复现 caper 的严格尾概率时，使用 `p_method = "legacy"`。`test = FALSE` 时返回 `NA`。
    - 只有在 `return_sim = TRUE` 且 `keep_null = TRUE` 同时满足时，D 才会保存两个零分布向量。
 3. **K 的零分布保存**：
    - K 支持显式置换矩阵与分块计算；可用 `return_sim = TRUE` 或 `keep_null = TRUE` 保存零分布。

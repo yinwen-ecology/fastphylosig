@@ -31,3 +31,18 @@
   }
   invisible(NULL)
 }
+
+.ace_fit_recovery_counts <- function(pointer) {
+  stability <- fast_ace_fit_stability_cpp(pointer)
+  c(er_recoveries = fast_ace_fit_recoveries_cpp(pointer),
+    stable_recoveries = stability[[1L]], probability_recoveries = stability[[2L]])
+}
+
+.expect_ace_fit_recovery_counts <- function(pointer, before, standalone) {
+  counts <- if (is.list(standalone)) standalone else attributes(standalone)
+  expected <- vapply(names(before), function(field) {
+    value <- counts[[field]]
+    if (is.null(value)) 0 else value
+  }, numeric(1L))
+  expect_identical(.ace_fit_recovery_counts(pointer) - before, expected)
+}

@@ -6,14 +6,14 @@ With optimized C++ kernels, fastphylosig is up to **23,591 times faster** than s
 
 [Website](https://yinwen-ecology.github.io/fastphylosig/) · [中文指南](USAGE_zh.md) · [fast_hetero case study](https://yinwen-ecology.github.io/fastphylosig/fast-hetero-case.html)
 
-**Current GitHub source: 0.3.6.** See [NEWS](NEWS.md) for numerical, inference and reliability fixes. The previous packaged GitHub release remains [0.3.5](https://github.com/yinwen-ecology/fastphylosig/releases/tag/v0.3.5).
+**Current version is 0.3.7.** See the [release notes](NEWS.md) or download the source package from [GitHub Releases](https://github.com/yinwen-ecology/fastphylosig/releases).
 
 ## Install
 
 Requires R ≥ 4.1.0 and a C++ toolchain, such as Rtools matching your R version on Windows. OpenMP is optional. Previous releases were checked on Linux, Windows and macOS, including a build without OpenMP; see the GitHub Actions status for the current commit.
 
 ```r
-# Install current GitHub source (0.3.6)
+# Install current GitHub source (0.3.7)
 install.packages(c("ape", "Rcpp", "RcppArmadillo", "remotes"))
 remotes::install_github("yinwen-ecology/fastphylosig")
 library(fastphylosig)
@@ -181,7 +181,7 @@ K and Delta plots use saved randomization distributions; D overlays both null di
 <summary><strong>Inference and MCMC diagnostics</strong></summary>
 
 - **Delta:** the estimate is posterior `mean(beta / alpha)`. Inspect `ESS_Delta`, `split_Rhat_Delta`, `MCSE_Delta` and available rank diagnostics, plus successful permutations and `MCSE_P` when testing. Defaults are ARD, `mcmc_sim = 10000`, `thin = 10`, `burn = 100`, `test = FALSE`.
-- **D:** null simulations standardize D even when `test = FALSE`. Results include `MCSE_P_random` and `MCSE_P_Brownian`. In `fast_hetero()`, `d_nsim` controls this standardization and `nsim` controls optional heterogeneity simulation.
+- **D:** null simulations standardize D even when `test = FALSE`. The default P values include ties and use the Monte Carlo correction. Use `p_method = "legacy"` to reproduce the caper-style tails. In `fast_hetero()`, `d_nsim` controls standardization and `nsim` controls heterogeneity simulation.
 
 </details>
 

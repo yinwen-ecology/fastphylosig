@@ -68,6 +68,30 @@
   }
 }
 
+test_that("the dispatcher accepts prepared without a redundant tree argument", {
+  f <- .fast_signal_e2e_fixture()
+  ctx <- prepare_tree(f$tree)
+  traits <- list(K = f$continuous, lambda = f$continuous,
+                 D = f$binary, Delta = f$categorical)
+  for (method in names(traits)) {
+    x <- traits[[method]]
+    extra <- switch(method, K = list(test = TRUE, nsim = 7L, return_sim = TRUE),
+      lambda = list(test = TRUE, lambda_profile = FALSE),
+      D = list(nsim = 7L, return_sim = TRUE),
+      Delta = list(test = TRUE, nsim = 3L, mcmc_sim = 80L, burn = 10L,
+                   thin = 3L, model = "ER", return_sim = TRUE))
+    run <- function(tree_args) {
+      set.seed(290L)
+      fit <- suppressWarnings(do.call(fast_signal, c(tree_args,
+        list(data = cbind(trait = x), method = method, progress = FALSE), extra)))
+      list(result = fit[names(fit)], seed = .Random.seed, workflow = attr(fit, "workflow")$raw_or_prepared)
+    }
+    expected <- run(list(tree = ctx))
+    expect_identical(expected$workflow, "prepared")
+    expect_identical(run(list(prepared = ctx)), expected)
+  }
+})
+
 test_that("K dispatcher equals fast_k for controlled permutations and NA masks", {
   testthat::skip_if_not_installed("ape")
   f <- .fast_signal_e2e_fixture()

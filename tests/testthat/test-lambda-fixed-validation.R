@@ -196,7 +196,15 @@
   # Keep the operation order stable for common offsets of 1e12 and above.
   baseline <- y[[1L]]
   shifted <- y - baseline
-  delta <- as.numeric(crossprod(one, inv %*% shifted) / sum_inv)
+  # Equal row multisets give equal row sums in exact arithmetic, so the GLS
+  # intercept is the ordinary mean. Use this identity even near singularity,
+  # where summing the explicit inverse can lose precision.
+  first_row <- sort(unname(Cl[1L, ]), method = "radix")
+  equal_row_sums <- all(vapply(seq_len(n), function(i) {
+    identical(sort(unname(Cl[i, ]), method = "radix"), first_row)
+  }, logical(1L)))
+  delta <- if (equal_row_sums) mean(shifted) else
+    as.numeric(crossprod(one, inv %*% shifted) / sum_inv)
   gls_mean <- baseline + delta
   centered <- shifted - delta
   quad <- as.numeric(crossprod(centered, inv %*% centered))
@@ -258,6 +266,57 @@
   )
 }
 
+test_that("the near-singular balanced-tree GLS mean equals the sample mean", {
+  tree <- .lfv_tree("ultrametric", 8L)
+  values <- .lfv_traits(tree, p = 6L, seed = 20260831L)[, 1L]
+  grid <- .lfv_grid(tree)
+  lambda <- grid[[length(grid) - 1L]]
+  expect_equal(.lfv_oracle(tree, values, lambda)$mean, mean(values),
+               tolerance = 1e-13)
+})
+
+test_that("fixed lambda retains positive variances beyond the contrast workspace range", {
+  tree <- ape::stree(4L, "star")
+  tree$edge.length <- 2^c(1023L, 1023L, 1023L, -1074L)[tree$edge[, 2L]]
+  core <- compile_tree_cpp(tree$edge, tree$edge.length, 4L)
+  y <- matrix(c(-7, -5, 5, 4), ncol = 1L)
+  fit <- fast_lambda_tree_fixed_cpp(core, y, c(0, 0.5, 1))
+
+  # The star covariance is diagonal. To double precision, the shortest
+  # branch pins the mean at 4 and the other branches determine the residuals.
+  sigma2 <- (203 / 4) * 2^-1023
+  logdet <- (3 * 1023 - 1074) * log(2)
+  logLik <- -0.5 * (4 * (1 + log(2 * pi) + log(sigma2)) + logdet)
+  expect_true(all(fit$valid))
+  expect_equal(as.numeric(fit$gls_mean), rep(4, 3L), tolerance = 1e-13)
+  expect_equal(as.numeric(fit$sigma2) / sigma2, rep(1, 3L), tolerance = 1e-13)
+  expect_equal(as.numeric(fit$logLik), rep(logLik, 3L), tolerance = 1e-13)
+})
+
+test_that("fractional lambda preserves subnormal internal branch contributions", {
+  # C[2, 2] = 5 * 2^-1074 at every lambda, including 1/2 where the
+  # transformed internal branch is smaller than the least positive double.
+  edge <- rbind(c(4L, 5L), c(5L, 1L), c(5L, 2L), c(4L, 3L))
+  core <- compile_tree_cpp(edge, 2^c(-1074L, 1012L, -1072L, 20L), 3L)
+  fit <- fast_lambda_tree_fixed_cpp(core, matrix(c(0, 1, 5), ncol = 1L), c(0, 0.5, 1))
+
+  # The other terms in the mean, residual variance and determinant are
+  # negligible at double precision for this scale separation.
+  sigma2 <- (16 / 3) * 2^-20
+  logdet <- log(5) + (1012 - 1074 + 20) * log(2)
+  logLik <- -0.5 * (3 * (1 + log(2 * pi) + log(sigma2)) + logdet)
+  expect_true(all(fit$valid))
+  expect_equal(as.numeric(fit$logLik), rep(logLik, 3L), tolerance = 1e-13)
+})
+
+test_that("fixed lambda restores GLS intercepts after extreme trait scaling", {
+  edge <- cbind(rep(4L, 3L), 1:3)
+  core <- compile_tree_cpp(edge, 2^c(-1074L, 1023L, 1023L), 3L)
+  y <- matrix(c(2^-1000, 2^1015, -2^1015), ncol = 1L)
+  fit <- fast_lambda_tree_fixed_cpp(core, y, c(0, 0.5, 1))
+  expect_true(all(fit$valid))
+  expect_equal(as.numeric(fit$gls_mean) / 2^-1000, rep(1, 3L), tolerance = 1e-13)
+})
 
 test_that("fixed lambda tree likelihood matches dense GLS over the allowed grid", {
   testthat::skip_if_not_installed("ape")

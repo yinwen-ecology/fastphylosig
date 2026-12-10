@@ -44,8 +44,9 @@
 .heterogeneity_delta_batch <- function(trees, data, columns, control, n, rows = NULL) {
   out <- list(estimate = rep(NA_real_, n), status = rep("undefined", n),
     message = rep(NA_character_, n), details = vector("list", n))
-  contexts <- lapply(trees, function(tree) .heterogeneity_delta_context(tree,
-    tree$tip.label, tree$tip.label, control, canonicalized = TRUE))
+  contexts <- lapply(trees, function(tree) tryCatch(
+    .heterogeneity_delta_context(tree, tree$tip.label, tree$tip.label,
+      control, canonicalized = TRUE), error = identity))
   group <- position <- integer(n)
   for (i in seq_along(columns)) {
     cols <- columns[[i]] + 1L
@@ -55,6 +56,11 @@
   for (j in seq_len(n)) {
     i <- group[j]
     if (!i) next
+    if (inherits(contexts[[i]], "error")) {
+      out$status[j] <- "invalid_subtree"
+      out$message[j] <- conditionMessage(contexts[[i]])
+      next
+    }
     fit <- .heterogeneity_delta_evaluate(contexts[[i]], data[[i]][,position[j]])
     out$estimate[j] <- fit$estimate; out$status[j] <- fit$status
     out$message[j] <- fit$message; out$details[[j]] <- fit$details
@@ -62,8 +68,12 @@
   if (!is.null(rows)) {
     # Only the tests need these contexts. Remap their local scan rows to the
     # original full-tree matrix after all observed traits have been evaluated.
-    for (i in seq_along(contexts)) contexts[[i]]$rows <- rows[[i]]
-    out$contexts <- lapply(group, function(i) if (i) contexts[[i]] else NULL)
+    for (i in seq_along(contexts)) {
+      if (!inherits(contexts[[i]], "error")) contexts[[i]]$rows <- rows[[i]]
+    }
+    out$contexts <- lapply(group, function(i) {
+      if (i && !inherits(contexts[[i]], "error")) contexts[[i]] else NULL
+    })
   }
   out
 }
@@ -71,19 +81,30 @@
 .heterogeneity_categorical_matrix <- function(table, tips, method = "Delta") {
   X <- matrix(NA_real_, nrow(table), ncol(table), dimnames = dimnames(table))
   labels <- vector("list", ncol(table))
+  invalid <- rep(NA_character_, ncol(table))
   matched <- rownames(table) %in% tips
   for (j in seq_len(ncol(table))) {
     z <- table[[j]]
-    if (is.numeric(z) && any((is.infinite(z) | is.nan(z)) & matched))
-      stop(method, " trait '", names(table)[j], "' contains non-finite values other than NA.", call. = FALSE)
-    observed <- !is.na(z) & matched
-    y <- droplevels(factor(z[observed]))
+    reason <- if (.trait_has_nonfinite(z, matched))
+      "contains non-finite values other than NA" else NULL
+    observed <- .trait_present(z) & matched
+    if (is.null(reason)) {
+      y <- droplevels(.trait_factor(z[observed]))
+      if (method == "D" && nlevels(y) > 2L) reason <- "contains more than two states"
+    }
+    if (!is.null(reason)) {
+      if (ncol(table) == 1L) {
+        stop(method, " trait '", names(table)[j], "' ", reason, ".", call. = FALSE)
+      }
+      invalid[j] <- reason
+      labels[[j]] <- character()
+      next
+    }
     labels[[j]] <- levels(y)
-    if (method == "D" && nlevels(y) > 2L)
-      stop("D trait '", names(table)[j], "' contains more than two states.", call. = FALSE)
     if (any(observed)) X[observed,j] <- as.integer(y) - if (method == "D") 1L else 0L
   }
   attr(X, "state_labels") <- labels
+  if (any(!is.na(invalid))) attr(X, "invalid_traits") <- invalid
   X
 }
 
@@ -175,7 +196,8 @@
 }
 
 .heterogeneity_delta_tests <- function(tree, core, local_contexts, X, nodes, clades,
-    overall, control, min_tips, test, nsim, keep_null, clade_test, clade_nsim) {
+    overall, control, min_tips, test, nsim, keep_null, clade_test, clade_nsim,
+    invalid_columns = integer()) {
   active_model <- NULL
   on.exit(if(!is.null(active_model))heterogeneity_mk_release_cpp(active_model),add=TRUE)
   summary <- data.frame(trait = colnames(X), status = "insufficient_clades",
@@ -209,7 +231,9 @@
     error = function(e) NULL) else NULL
   common_tree <- if (!is.null(canonical_tree)) tryCatch(.fast_ace_tree_workspace(canonical_tree),
     error = function(e) NULL) else NULL
-  for (j in seq_len(ncol(X))) {
+  trait_columns <- seq_len(ncol(X))
+  if (length(invalid_columns)) trait_columns <- trait_columns[-invalid_columns]
+  for (j in trait_columns) {
     ids <- (seq_along(nodes) - 1L) * ncol(X) + j
     eligible <- which(clades$n_species[ids] >= min_tips)
     if (!length(eligible)) next

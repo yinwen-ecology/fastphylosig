@@ -1,3 +1,59 @@
+test_that("clade compilation enforces the tree input types before fitting", {
+  z <- .hetero_fixture()
+  malformed <- list(z$tree, z$tree, z$tree, z$tree)
+  malformed[[1]]$edge.length <- factor(z$tree$edge.length)
+  malformed[[2]]$edge.length <- matrix(z$tree$edge.length, ncol = 1L)
+  malformed[[3]]$edge.length <- structure(z$tree$edge.length, class = "Date")
+  malformed[[4]]$edge <- structure(z$tree$edge, class = "factor",
+    levels = as.character(seq_len(max(z$tree$edge))))
+  issue <- c(rep("invalid_branch_lengths", 3L), "invalid_edge")
+
+  set.seed(566)
+  seed <- .Random.seed
+  for (method in c("K", "lambda", "D", "Delta")) {
+    for (i in seq_along(malformed)) {
+      expect_true(issue[i] %in% check_tree(malformed[[i]], method)$issues$code)
+      expect_error(fast_hetero(malformed[[i]], z$X, method = method,
+        nodes = z$nodes, progress = FALSE), issue[i])
+    }
+  }
+  expect_identical(.Random.seed, seed)
+
+  numeric_tree <- z$tree
+  numeric_tree$edge.length <- as.integer(numeric_tree$edge.length)
+  storage.mode(numeric_tree$edge) <- "double"
+  expected <- fast_hetero(z$tree, z$X, nodes = z$nodes, progress = FALSE)
+  actual <- fast_hetero(numeric_tree, z$X, nodes = z$nodes, progress = FALSE)
+  expect_identical(actual$clades, expected$clades)
+  expect_identical(.Random.seed, seed)
+})
+
+test_that("invalid D trait diagnostics exclude explicit missing factor levels", {
+  z <- .hetero_fixture()
+  invalid <- rep(c("NA", "a", "b"), length.out = nrow(z$X))
+  invalid[c(1L, 3L, 33L, 44L)] <- NA_character_
+  data <- data.frame(invalid = addNA(factor(invalid)),
+    valid = rep(c("NA", "present"), length.out = nrow(z$X)),
+    row.names = z$tree$tip.label)
+  options <- list(tree = z$tree, method = "D", nodes = z$nodes,
+    overall = TRUE, d_nsim = 101L, progress = FALSE)
+  set.seed(782)
+  expected <- do.call(fast_hetero, c(list(data = data["valid"]), options))
+  seed <- .Random.seed
+  set.seed(782)
+  actual <- do.call(fast_hetero, c(list(data = data), options))
+  expect_identical(.Random.seed, seed)
+  rows <- actual$clades$trait == "invalid"
+  observed <- setNames(!is.na(invalid), z$tree$tip.label)
+  expect_identical(actual$clades$n_species[rows], unname(vapply(
+    actual$selection$tips, function(tips) sum(observed[tips]), integer(1))))
+  expect_identical(actual$clades$status[rows], rep("invalid_trait", 2L))
+  expect_identical(actual$overall$n_species[1L], sum(observed))
+  expect_identical(actual$overall$status[1L], "invalid_trait")
+  expect_equal(actual$clades[!rows, ], expected$clades, ignore_attr = "row.names")
+  expect_equal(actual$overall[2L, ], expected$overall, ignore_attr = "row.names")
+})
+
 test_that("ineligible K and lambda crowns do not receive local signal P values", {
   z <- .hetero_fixture()
   x <- z$X
@@ -107,4 +163,29 @@ test_that("Mk caches repeated lengths exactly and accommodates large trees", {
   set.seed(13)
   expect_identical(native, .hetero_er_states(core, 4L, .3, 11L))
   expect_identical(.Random.seed, seed)
+})
+
+test_that("Mk proposals resolve extreme transitions and validate the stored branch lengths", {
+  fixtures <- readRDS(test_path("fixtures", "ace-ard-exposures.rds"))
+  z <- Filter(function(case) case$kind == "mixed_lengths" && case$i == 13L,
+    fixtures$regular)[[1L]]
+  core <- compile_tree_cpp(z$edges, z$lengths, length(z$y))
+  set.seed(341)
+  seed <- .Random.seed
+  ptr <- heterogeneity_mk_prepare_cpp(core, z$index, z$q)
+  on.exit(heterogeneity_mk_release_cpp(ptr))
+  bounds <- heterogeneity_mk_loglik_bounds_cpp(ptr, core, matrix(z$y, ncol = 1L))
+  expected <- -z$deviance / 2 - log(3)
+  expect_true(bounds[1L, 1L] <= expected + 1e-8)
+  expect_true(bounds[1L, 2L] >= expected - 1e-8)
+  altered <- compile_tree_cpp(z$edges, rep(1, length(z$lengths)), length(z$y))
+  expect_error(heterogeneity_mk_loglik_bounds_cpp(ptr, altered, matrix(z$y, ncol = 1L)),
+    "branch lengths do not match")
+  expect_identical(.Random.seed, seed)
+  states <- heterogeneity_mk_simulate_cpp(ptr, 7L)
+  expect_true(all(states %in% 1:3))
+  after <- .Random.seed
+  set.seed(341)
+  invisible(runif(7L * (nrow(z$edges) + 1L)))
+  expect_identical(.Random.seed, after)
 })

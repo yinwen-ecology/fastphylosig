@@ -8,15 +8,23 @@
 
 namespace fastphylosig {
 
+// A common power-of-two change of units must retain each branch exactly and
+// leave normal precision for computations on the scaled tree.
+inline bool exact_normal_branch_scale(const double length, const int exponent) {
+  if (length == 0) return true;
+  const double scaled = std::scalbn(length, -exponent);
+  return std::isnormal(scaled) && std::scalbn(scaled, exponent) == length;
+}
+
 // Inclusive permutation tails are defined on mathematical statistic values.
 // Equivalent permutations can differ by a few ulps when evaluated in another
 // order or backend; only that machine-precision neighbourhood is a tie.
 inline bool inclusive_upper_tail(const double value, const double observed) {
   if (value >= observed) return true;
   if (!std::isfinite(value) || !std::isfinite(observed)) return false;
-  const double scale = std::max(1.0, std::max(std::fabs(value),
-                                               std::fabs(observed)));
-  const double tie = 8.0 * std::numeric_limits<double>::epsilon() * scale;
+  const double scale = std::max(std::fabs(value), std::fabs(observed));
+  const double tie = 8.0 * std::max(std::numeric_limits<double>::epsilon() * scale,
+                                    std::numeric_limits<double>::denorm_min());
   return observed - value <= tie;
 }
 

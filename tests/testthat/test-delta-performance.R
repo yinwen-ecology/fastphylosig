@@ -47,7 +47,9 @@ test_that("prepared ACE fits retain numerical pruning equivalence", {
     for(p in params) {
       expected <- fast_ace_discrete_deviance_cpp(w$edge,w$edge_length,state,w$rate$rate_index,p,FALSE)
       .expect_ace_numerical_equivalent(fast_ace_discrete_deviance_cpp(w$edge,w$edge_length,state,w$rate$rate_index,p,TRUE), expected)
-      .expect_ace_numerical_equivalent(fast_ace_fit_deviance_cpp(ptr,p), expected)
+      before <- .ace_fit_recovery_counts(ptr)
+      .expect_ace_numerical_equivalent(fast_ace_fit_deviance_cpp(ptr,p), expected[[1L]])
+      .expect_ace_fit_recovery_counts(ptr, before, expected)
     }
     # PORT/MKL may choose different optimizer paths. Check each returned fit
     # at its own parameters, while checking tightly bounded same-parameter numerical equivalence.
@@ -62,12 +64,16 @@ test_that("prepared ACE fits retain numerical pruning equivalence", {
       p <- fit$rates
       expected <- fast_ace_discrete_deviance_cpp(w$edge, w$edge_length,
         state, w$rate$rate_index, p, FALSE)
-      .expect_ace_numerical_equivalent(fast_ace_fit_deviance_cpp(ptr, p), expected)
-      expect_equal(fit$loglik, -expected / 2, tolerance = 1e-12)
+      before <- .ace_fit_recovery_counts(ptr)
+      .expect_ace_numerical_equivalent(fast_ace_fit_deviance_cpp(ptr, p), expected[[1L]])
+      .expect_ace_fit_recovery_counts(ptr, before, expected)
+      expect_equal(fit$loglik, -expected[[1L]] / 2, tolerance = 1e-12)
       ordinary <- fast_ace_discrete_liks_cpp(w$edge, w$edge_length,
         state, w$rate$rate_index, p, FALSE, FALSE)
+      before <- .ace_fit_recovery_counts(ptr)
       prepared <- fast_ace_fit_liks_cpp(ptr, p, FALSE)
-      .expect_ace_numerical_equivalent(prepared, ordinary)
+      .expect_ace_numerical_equivalent(prepared, ordinary[names(prepared)])
+      .expect_ace_fit_recovery_counts(ptr, before, ordinary)
       expect_equal(unname(fit$lik.anc), unname(ordinary$lik.anc),
         tolerance = 1e-12)
       expect_true(all(is.finite(p) & p >= 0))

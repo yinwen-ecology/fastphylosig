@@ -257,7 +257,7 @@ test_that("golden D calibration uses explicit null matrices", {
   fit <- suppressMessages(fast_d(
     .golden_tree(), x, test = TRUE, nsim = ncol(states$random),
     random_states = states$random, brownian_states = states$brownian,
-    return_sim = TRUE, verbose = FALSE
+    return_sim = TRUE, verbose = FALSE, p_method = "legacy"
   ))
 
   expect_s3_class(fit, "phylo.d")
@@ -280,7 +280,7 @@ test_that("golden D calibration uses explicit null matrices", {
   relabelled <- suppressMessages(fast_d(
     .golden_tree(), labels, test = TRUE, nsim = ncol(states$random),
     random_states = states$random, brownian_states = states$brownian,
-    return_sim = FALSE, verbose = FALSE
+    return_sim = FALSE, verbose = FALSE, p_method = "legacy"
   ))
   expect_equal(relabelled$DEstimate, fit$DEstimate, tolerance = 1e-12)
   expect_equal(relabelled$Pval1, fit$Pval1, tolerance = 1e-12)

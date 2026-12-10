@@ -4,7 +4,7 @@
 
 // Shared production kernels; callers inside C++ bypass generated .Call wrappers.
 Rcpp::List fast_k_tree_batch_cpp(const Rcpp::List& compiled_tree,
-                               const Rcpp::NumericMatrix& X, int trait_chunk);
+    const Rcpp::NumericMatrix& X, int trait_chunk, bool report_diagnostics);
 Rcpp::List fast_k_tree_permutation_cpp(const Rcpp::List& compiled_tree,
     const Rcpp::NumericMatrix& X, int nsim, SEXP permutations, int trait_chunk,
     bool return_sim, bool include_observed, int n_threads, int simulation_chunk);

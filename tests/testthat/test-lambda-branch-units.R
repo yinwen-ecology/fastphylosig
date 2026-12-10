@@ -53,3 +53,124 @@ test_that("pooled ML and REML and bootstrap are invariant to common branch units
     expect_equal(b$null,a$null,tolerance=1e-5)
   }
 })
+
+test_that("the spectral reference remains valid under extreme common branch scaling", {
+  set.seed(128)
+  tree <- ape::rtree(30L)
+  x <- ape::rTraitCont(tree)[tree$tip.label]
+  fit <- function(tr) .fast_signal_with_engine(tr, x, method = "lambda",
+    test = TRUE, engine = "spectral", verbose = FALSE, lambda_profile = FALSE)
+  basis <- function(tr) .lambda_spectral_cache(ape::vcv.phylo(tr))$values
+  reference <- fit(tree)
+  for (s in c(2^-650, 2^650)) {
+    scaled <- tree
+    scaled$edge.length <- s * scaled$edge.length
+    value <- fit(scaled)
+    expect_equal(basis(scaled), basis(tree), tolerance = 1e-13)
+    expect_equal(value$lambda, reference$lambda, tolerance = 1e-10)
+    expect_equal(value$logL, reference$logL, tolerance = 1e-10)
+    expect_equal(value$P, reference$P, tolerance = 1e-10)
+  }
+})
+
+test_that("a serialized spectral cache from before scale recovery is refreshed", {
+  set.seed(128)
+  tree <- ape::rtree(30L)
+  expected <- .lambda_spectral_cache(ape::vcv.phylo(tree))$values
+  tree$edge.length <- tree$edge.length * 2^650
+  ctx <- prepare_tree(tree)
+  key <- .tree_mask_key(seq_len(ctx$n_tip), ctx$n_tip)
+  payload <- .prepare_numerical_payload(tree, need_lambda = TRUE)
+  payload$lambda_spectral$values[] <- 0
+  attr(payload$lambda_spectral, "stable_branch_scaling") <- NULL
+  invisible(.cache_store_payload(ctx, key, payload))
+
+  reopened <- unserialize(serialize(ctx, NULL))
+  group <- .prepared_tree_subset(reopened, need_lambda = TRUE)
+  expect_equal(group$lambda_spectral$values, expected, tolerance = 1e-13)
+  expect_identical(get(key, reopened$numerical_cache)$lambda_spectral, group$lambda_spectral)
+  expect_equal(cache_info(reopened)$bytes_used, .payload_bytes(group))
+})
+
+test_that("common branch scaling preserves short heterogeneous edges", {
+  tree <- ape::stree(4L, "balanced")
+  stem <- 2^400
+  x <- c(0, 1, 0, 0)
+  for (pair in list(c(1.25, 1.375), c(1, 2))) {
+    terminal <- c(pair, 3, 3) * 2^-674
+    tree$edge.length <- ifelse(tree$edge[, 2L] <= 4L, terminal[tree$edge[, 2L]], stem)
+    core <- compile_tree_cpp(tree$edge, tree$edge.length, 4L)
+    # Independent two-block calculation for the two cherries at lambda = 1.
+    pairs <- c(sum(terminal[1:2]), sum(terminal[3:4]))
+    variance <- stem + terminal[c(1L, 3L)] * (terminal[c(2L, 4L)] / pairs)
+    pair_mean <- c(terminal[1L] / pairs[1L], 0)
+    gls_mean <- sum(pair_mean / variance) / sum(1 / variance)
+    quadratic <- 1 / pairs[1L] + diff(pair_mean)^2 / sum(variance)
+    logdet <- sum(log(pairs) + log(variance))
+    log_likelihood <- -.5 * (4 * (1 + log(2 * pi) + log(quadratic / 4)) + logdet)
+
+    fit <- fast_lambda_tree_fixed_cpp(core, matrix(x), 1)
+    expect_true(fit$valid[1L])
+    expect_equal(fit$gls_mean[1L], gls_mean, tolerance = 1e-12)
+    expect_equal(fit$sigma2[1L] / (quadratic / 4), 1, tolerance = 1e-12)
+    expect_equal(fit$logLik[1L], log_likelihood, tolerance = 1e-12)
+
+    k <- fast_k_tree_batch_cpp(core, matrix(x))
+    expect_equal(k$gls_mean[1L], gls_mean, tolerance = 1e-12)
+    expect_equal(k$denominator[1L] / quadratic, 1, tolerance = 1e-12)
+    d <- suppressWarnings(fast_d(tree, setNames(x, tree$tip.label),
+      nsim = 11L, progress = FALSE))
+    expect_equal(d$Parameters$Observed, 1 + pair_mean[1L], tolerance = 1e-12)
+  }
+})
+
+test_that("lambda restores variance units before narrowing an extreme quadratic", {
+  tree <- ape::stree(4L, "balanced")
+  result <- function(stem, terminal, x) {
+    tree$edge.length <- ifelse(tree$edge[, 2L] <= 4L, terminal, stem)
+    core <- compile_tree_cpp(tree$edge, tree$edge.length, 4L)
+    fast_lambda_tree_fixed_cpp(core, matrix(x), 1)
+  }
+  # For two equal-length cherries, log|C| is twice the log of the
+  # within-cherry contrast variance plus the log of its mean variance.
+  verify <- function(fit, stem, terminal, sigma2, mean) {
+    logdet <- 2 * (log(2 * terminal) + log(stem + terminal / 2))
+    loglik <- -.5 * (4 * (1 + log(2 * pi) + log(sigma2)) + logdet)
+    expect_true(fit$valid[1L])
+    expect_identical(fit$status[1L], "ok")
+    expect_equal(fit$sigma2[1L] / sigma2, 1, tolerance = 5e-12)
+    expect_equal(fit$gls_mean[1L] / mean, 1, tolerance = 1e-12)
+    expect_lt(abs(fit$logLik[1L] - loglik), 1e-8)
+  }
+
+  # The normalized quadratic exceeds the double exponent range.
+  stem <- 2^400
+  terminal <- 2^-620
+  x <- c(0, 64, 0, 0)
+  verify(result(stem, terminal, x), stem, terminal, 64^2 / (8 * terminal), 16)
+
+  # Normalizing the trait can push the working quadratic below the
+  # double range even though the between-cherry contrast is informative.
+  stem <- 2^1020
+  terminal <- 2^-100
+  origin <- 2^400
+  shift <- 2^348
+  x <- c(origin, origin, origin + shift, origin + shift)
+  variance <- shift * (shift / (2 * stem)) / 4
+  verify(result(stem, terminal, x), stem, terminal, variance, origin + shift / 2)
+
+  # A direct root tip can cause the precision messages to overflow when
+  # long double has the range of double, even without a short pendant to stem ratio.
+  star <- ape::stree(4L, "star")
+  stem <- 2^400
+  terminal <- 2^-620
+  star$edge.length <- c(stem, rep(terminal, 3L))
+  core <- compile_tree_cpp(star$edge, star$edge.length, 4L)
+  fit <- fast_lambda_tree_fixed_cpp(core, matrix(c(0, 64, 0, 0)), 1)
+  variance <- 64^2 / (6 * terminal)
+  loglik <- -.5 * (4 * (1 + log(2 * pi) + log(variance)) + log(stem) + 3 * log(terminal))
+  expect_true(fit$valid[1L])
+  expect_equal(fit$sigma2[1L] / variance, 1, tolerance = 5e-12)
+  expect_equal(fit$gls_mean[1L], 64 / 3, tolerance = 1e-12)
+  expect_lt(abs(fit$logLik[1L] - loglik), 1e-8)
+})

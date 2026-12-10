@@ -24,7 +24,8 @@
 \item{trait}{Trait column name. Required for multiple traits.}
 
 \item{...}{Further arguments passed to `graphics::plot()` (clade view) or
-`ape::plot.phylo()` (tree view). For example `type = "fan"` selects a fan.}
+`ape::plot.phylo()` (tree view). For example `type = "fan"` selects a fan.
+In the tree view, `plot = FALSE` prepares the layout without adding annotations.}
 
 \item{tree}{The original phylo tree, or prepared context, used in the scan.
 Required for the tree view. Selected nodes and their descendant labels are
@@ -51,8 +52,10 @@ unavailable are explicitly identified. No tests are run while plotting.}
 }
 \value{
 Invisibly, the clade table for the clade view, or a list with the
-  plotting tree, source-to-plot node mapping, clade table, owner indices and
-  colours for the tree view. BM bars are reference envelopes, not confidence
+  mapped tree, source-to-plot node mapping, clade table, owner indices and
+  colours for the tree view. If drawing requires scaled branch coordinates,
+  \code{plot_branch_unit} gives their unit and the returned tree retains the
+  original lengths. BM bars are reference envelopes, not confidence
   intervals. Tree colours represent crown-clade estimates, not branch-specific
   estimates. More deeply nested selected crowns take precedence, including
   unavailable estimates. Crown stems retain the enclosing crown colour.

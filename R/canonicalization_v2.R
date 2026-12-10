@@ -130,20 +130,7 @@
 }
 
 .v2_label_vector_payload <- function(label_bytes) {
-  sizes <- lengths(label_bytes)
-  total <- 4 + sum(4 + sizes)
-  encoded <- raw(total)
-  encoded[seq_len(4L)] <- .v2_u32_be(length(label_bytes))
-  cursor <- 5L
-  for (i in seq_along(label_bytes)) {
-    encoded[cursor:(cursor + 3L)] <- .v2_u32_be(sizes[[i]])
-    cursor <- cursor + 4L
-    if (sizes[[i]]) {
-      encoded[cursor:(cursor + sizes[[i]] - 1L)] <- label_bytes[[i]]
-      cursor <- cursor + sizes[[i]]
-    }
-  }
-  encoded
+  canonical_label_payload_cpp(label_bytes)
 }
 
 .v2_source_fields <- function(tree) {
@@ -155,7 +142,8 @@
   if (n_tip < 2L) .v2_abort("tree must contain at least two tips")
 
   edge_input <- tree$edge
-  if (!is.matrix(edge_input) || ncol(edge_input) != 2L ||
+  if (!is.matrix(edge_input) || !is.numeric(edge_input) || is.complex(edge_input) ||
+      ncol(edge_input) != 2L ||
       !nrow(edge_input)) {
     .v2_abort("edge must be a non-empty two-column matrix")
   }
@@ -169,8 +157,8 @@
   edge <- matrix(as.integer(edge_values), ncol = 2L,
                  dimnames = dimnames(edge_input))
 
-  n_node <- as.numeric(tree$Nnode)
-  if (length(n_node) != 1L || is.na(n_node) || !is.finite(n_node) ||
+  n_node <- tree$Nnode
+  if (!is.numeric(n_node) || is.complex(n_node) || length(n_node) != 1L || !is.finite(n_node) ||
       n_node < 1 || n_node != floor(n_node) ||
       n_node > .Machine$integer.max) {
     .v2_abort("Nnode must be a positive integer")
@@ -184,6 +172,9 @@
   edge_length <- tree$edge.length
   if (is.null(edge_length) || length(edge_length) != nrow(edge)) {
     .v2_abort("edge.length must be present with one value per edge")
+  }
+  if (!is.numeric(edge_length) || is.complex(edge_length) || !is.null(dim(edge_length))) {
+    .v2_abort("edge.length must be a numeric vector")
   }
   edge_length <- suppressWarnings(as.numeric(edge_length))
   if (anyNA(edge_length) || any(!is.finite(edge_length)) ||
@@ -260,6 +251,21 @@
   out <- tree
   out$edge <- canonical_edge
   out$edge.length <- canonical_lengths
+  if (inherits(tree, "simmap")) {
+    if (is.list(tree$maps) && length(tree$maps) == nrow(tree$edge)) {
+      out$maps <- tree$maps[source_rows]
+    }
+    if (is.matrix(tree$mapped.edge) && nrow(tree$mapped.edge) == nrow(tree$edge)) {
+      out$mapped.edge <- tree$mapped.edge[source_rows, , drop = FALSE]
+      if (!is.null(rownames(tree$mapped.edge)) &&
+          identical(rownames(tree$mapped.edge), paste(tree$edge[, 1L], tree$edge[, 2L], sep = ","))) {
+        rownames(out$mapped.edge) <- paste(canonical_edge[, 1L], canonical_edge[, 2L], sep = ",")
+      }
+    }
+    if (is.matrix(tree$node.states) && identical(dim(tree$node.states), c(nrow(tree$edge), 2L))) {
+      out$node.states <- tree$node.states[source_rows, , drop = FALSE]
+    }
+  }
   out$Nnode <- as.integer(n_node)
   if (!is.null(tree$node.label) && length(tree$node.label) == n_node) {
     source_internal_order <- order(
@@ -276,7 +282,6 @@
     out$node.label <- canonical_labels
   }
   out$tip.label <- tree$tip.label
-  class(out) <- unique(c("phylo", class(tree)))
   # The rows above follow the V2 canonical postorder contract, which is not an
   # assertion about ape's private traversal layout.  Remove any stale input
   # marker so numerical consumers can request their own ape ordering safely.
@@ -352,8 +357,20 @@
 }
 
 
-.v2_canonical_fingerprint_fields <- function(fields) {
+.v2_encode_tree_fields <- function(fields) {
   edge <- fields$edge
+  list(
+    tip_label = .v2_field("tip.label", "utf8-vector",
+                          .v2_label_vector_payload(fields$labels$bytes)),
+    n_node = .v2_field("Nnode", "u32", .v2_u32_be(fields$n_node)),
+    edge_dim = .v2_field("edge_dim", "u32-vector", .v2_u32_payload(dim(edge))),
+    edge = .v2_field("edge", "u32-vector", .v2_u32_payload(as.numeric(t(edge)))),
+    edge_length = .v2_field("edge.length", "binary64-vector",
+                            .v2_double_payload(fields$edge_length))
+  )
+}
+
+.v2_canonical_fingerprint_fields <- function(fields, encoded = .v2_encode_tree_fields(fields)) {
   .v2_raw_concat(list(
     .v2_field("domain", "ascii",
                .v2_ascii_raw("fastphylosig.canonical.tree")),
@@ -361,15 +378,12 @@
       .v2_canonical_contract_version
     )),
     .v2_field("tip_count", "u32", .v2_u32_be(fields$n_tip)),
-    .v2_field("tip.label", "utf8-vector",
-               .v2_label_vector_payload(fields$labels$bytes)),
-    .v2_field("Nnode", "u32", .v2_u32_be(fields$n_node)),
-    .v2_field("edge_count", "u32", .v2_u32_be(nrow(edge))),
-    .v2_field("edge_dim", "u32-vector", .v2_u32_payload(dim(edge))),
-    .v2_field("edge", "u32-vector",
-               .v2_u32_payload(as.numeric(t(edge)))),
-    .v2_field("edge.length", "binary64-vector",
-               .v2_double_payload(fields$edge_length))
+    encoded$tip_label,
+    encoded$n_node,
+    .v2_field("edge_count", "u32", .v2_u32_be(nrow(fields$edge))),
+    encoded$edge_dim,
+    encoded$edge,
+    encoded$edge_length
   ))
 }
 
@@ -386,22 +400,18 @@
 
 .v2_tree_fingerprint_raw <- .v2_canonical_fingerprint_raw
 
-.v2_protected_snapshot_fields <- function(fields) {
-  edge <- fields$edge
+.v2_protected_snapshot_fields <- function(fields, encoded = .v2_encode_tree_fields(fields)) {
   .v2_raw_concat(list(
     .v2_field("domain", "ascii",
                .v2_ascii_raw("fastphylosig.protected.source.tree")),
     .v2_field("schema_version", "u32", .v2_u32_be(
       .v2_protected_snapshot_version
     )),
-    .v2_field("tip.label", "utf8-vector",
-               .v2_label_vector_payload(fields$labels$bytes)),
-    .v2_field("edge_dim", "u32-vector", .v2_u32_payload(dim(edge))),
-    .v2_field("edge", "u32-vector",
-               .v2_u32_payload(as.numeric(t(edge)))),
-    .v2_field("edge.length", "binary64-vector",
-               .v2_double_payload(fields$edge_length)),
-    .v2_field("Nnode", "u32", .v2_u32_be(fields$n_node))
+    encoded$tip_label,
+    encoded$edge_dim,
+    encoded$edge,
+    encoded$edge_length,
+    encoded$n_node
   ))
 }
 
@@ -411,23 +421,21 @@
 
 # The prepared boundary needs both exact encodings for the same canonical
 # tree.  Parse and validate protected fields once, then construct the two
-# independently domain-separated byte streams from that shared evidence.
+# independently domain-separated byte streams from the same encoded fields.
 .v2_context_evidence <- function(tree) {
   fields <- .v2_source_fields(tree)
-  if (!.v2_is_canonical_fields(fields)) {
-    .v2_abort("prepared tree is not a valid V2 canonical tree")
-  }
+  encoded <- .v2_encode_tree_fields(fields)
   list(
     fingerprint = .tree_fingerprint(
-      tree, .canonical = TRUE, .fields = fields
+      tree, .canonical = TRUE, .fields = fields, .encoded = encoded
     ),
-    protected_snapshot = .v2_protected_snapshot_fields(fields)
+    protected_snapshot = .v2_protected_snapshot_fields(fields, encoded)
   )
 }
 
 .v2_protected_snapshot <- function(tree) {
   fields <- .v2_source_fields(tree)
-  encoded <- .v2_protected_snapshot_raw(tree)
+  encoded <- .v2_protected_snapshot_fields(fields)
   list(
     schema_version = .v2_protected_snapshot_version,
     encoded = encoded,

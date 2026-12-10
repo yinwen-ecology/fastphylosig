@@ -234,7 +234,7 @@ test_that("D root placements match caper observed contrasts under controlled nul
         rooted, binary[rooted$tip.label], test = TRUE, nsim = 2L,
         random_states = caper_bundle$random,
         brownian_states = caper_bundle$brownian,
-        return_sim = TRUE, verbose = FALSE, progress = FALSE
+        return_sim = TRUE, verbose = FALSE, progress = FALSE, p_method = "legacy"
       )))
       reference <- caper_bundle$reference
       testthat::expect_equal(
@@ -336,7 +336,7 @@ test_that("zero terminal and internal branches agree between check_tree and fast
   )
 })
 
-test_that("D controlled ties use caper strict tails and expose a failed denominator", {
+test_that("D leaves both tests unavailable after a failed denominator", {
   testthat::skip_if_not_installed("ape")
   tree <- ape::read.tree(text = "((a:1,b:1):1,(c:1,d:1):1);")
   observed <- c(a = 0, b = 0, c = 1, d = 1)
@@ -350,11 +350,8 @@ test_that("D controlled ties use caper strict tails and expose a failed denomina
     return_sim = TRUE, verbose = FALSE, progress = FALSE
   )))
 
-  # caper::phylo.d() defines P_random as sum(random < observed)/nsim
-  # and P_Brownian as sum(Brownian > observed)/nsim.  Equality is not
-  # an exceedance, so both controlled tails are exactly zero here.
-  testthat::expect_equal(got$P_random, 0, tolerance = 0)
-  testthat::expect_equal(got$P_Brownian, 0, tolerance = 0)
+  testthat::expect_true(is.na(got$P_random))
+  testthat::expect_true(is.na(got$P_Brownian))
   testthat::expect_equal(got$nsim_successful_random, 3L)
   testthat::expect_equal(got$nsim_successful_brownian, 3L)
   testthat::expect_true(is.na(got$DEstimate))

@@ -86,7 +86,7 @@
       is.na(keep_null)) {
     stop("keep_null must be TRUE or FALSE.", call. = FALSE)
   }
-  store_null <- isTRUE(return_sim) || isTRUE(keep_null)
+  store_null <- keep_null
   if (is.null(x)) {
     x <- X
   }
@@ -100,8 +100,9 @@
   vector_input <- is.null(dim(x))
   if (is.null(lambda_profile)) {
     lambda_profile <- method == "lambda" && vector_input
-  } else {
-    lambda_profile <- isTRUE(lambda_profile)
+  } else if (!is.logical(lambda_profile) || length(lambda_profile) != 1L ||
+             is.na(lambda_profile)) {
+    stop("lambda_profile must be TRUE, FALSE, or NULL.", call. = FALSE)
   }
   if (!is.numeric(lambda_profile_points) ||
       length(lambda_profile_points) != 1L ||
@@ -409,7 +410,7 @@ fast_lambda <- function(tree, x = NULL, test = FALSE, se = NULL,
 
 # Unified public entry point.  It performs dispatch only; progress/runtime
 # contexts are created exactly once by the selected production target.
-fast_signal <- function(tree, data = NULL, method = NULL, ..., x = NULL,
+fast_signal <- function(tree = NULL, data = NULL, method = NULL, ..., x = NULL,
                         X = NULL, prepared = NULL, trait_chunk = 64L) {
   method <- .normalize_fast_signal_method(method)
   if (!is.null(data) && (!is.null(x) || !is.null(X))) {
@@ -487,9 +488,10 @@ fast_signal <- function(tree, data = NULL, method = NULL, ..., x = NULL,
   ctx <- .analysis$ctx
   tree <- ctx$tree
   if (method == "K" && test) {
-    if (!is.numeric(nsim) || length(nsim) != 1L || !is.finite(nsim) ||
-        nsim < 1 || nsim != floor(nsim)) {
-      stop("nsim must be a positive integer when test = TRUE.",
+    if (!is.numeric(nsim) || is.complex(nsim) || length(nsim) != 1L ||
+        !is.finite(nsim) || nsim < 1 || nsim > .Machine$integer.max ||
+        nsim != floor(nsim)) {
+      stop("nsim must be a positive integer when test = TRUE and within the R integer range.",
            call. = FALSE)
     }
     nsim <- as.integer(nsim)
@@ -524,7 +526,8 @@ fast_signal <- function(tree, data = NULL, method = NULL, ..., x = NULL,
   }
   base_tree <- base_group$tree
   base_idx <- match(base_tree$tip.label, tree_tips)
-  X0 <- X_raw[base_tree$tip.label, , drop = FALSE]
+  X0 <- if (identical(rownames(X_raw), base_tree$tip.label)) X_raw else
+    X_raw[base_tree$tip.label, , drop = FALSE]
   n0 <- nrow(X0)
   traits <- colnames(X0)
   p <- ncol(X0)
@@ -541,12 +544,13 @@ fast_signal <- function(tree, data = NULL, method = NULL, ..., x = NULL,
     .runtime_stage(.runtime, "Testing lambda = 0...")
   }
 
-  present <- !is.na(X0)
-  n_species <- as.integer(colSums(present))
-  n_removed_na <- n0 - n_species
   # Reuse the shared NA-mask grouping exactly; this also preserves the
   # historical per-trait <2-retained-species note/NA behavior.
   mask_groups <- .analysis$na_patterns
+  n_species <- if (is.matrix(X) && !is.object(X) && !is.null(mask_groups$n_keep)) {
+    mask_groups$n_keep[mask_groups$group_id]
+  } else as.integer(colSums(!is.na(X0)))
+  n_removed_na <- n0 - n_species
 
   if (isTRUE(verbose) && (length(removed_tree) || length(removed_data))) {
     message(sprintf(
@@ -624,14 +628,16 @@ fast_signal <- function(tree, data = NULL, method = NULL, ..., x = NULL,
     }
     group_tree <- group$tree
     C <- group$C
-    Xg <- X0[group_tree$tip.label, idx, drop = FALSE]
+    Xg <- if (identical(group_tree$tip.label, rownames(X0)) &&
+              identical(idx, seq_len(p))) X0 else X0[group_tree$tip.label, idx, drop = FALSE]
 
     if (method == "K") {
       tree_result <- NULL
       if (engine %in% c("tree", "validate")) {
         if (!test) {
           tree_result <- fast_k_tree_batch_cpp(
-            group$compiled_tree, Xg, trait_chunk = trait_chunk
+            group$compiled_tree, Xg, trait_chunk = trait_chunk,
+            report_diagnostics = FALSE
           )
         } else {
           tree_permutations <- permutations
@@ -742,7 +748,12 @@ fast_signal <- function(tree, data = NULL, method = NULL, ..., x = NULL,
         K_fast[idx] <- K_tree[idx]
       }
     } else {
-      maxlam <- .max_lambda(group_tree)
+      maxlam <- if (engine == "tree") NULL else .max_lambda(group_tree)
+      if (!is.null(maxlam) && is.infinite(maxlam)) {
+        status[idx] <- "unrepresentable_lambda_bound"
+        notes[idx] <- "The tree's lambda search bound exceeds double range."
+        next
+      }
       if (engine %in% c("tree", "validate")) {
         tree_fit <- fast_lambda_tree_optimize_cpp(
           compiled_tree = group$compiled_tree,
@@ -771,6 +782,15 @@ fast_signal <- function(tree, data = NULL, method = NULL, ..., x = NULL,
         if (any(invalid)) {
           notes[idx[invalid]] <- as.character(tree_fit$status[invalid])
           status[idx[invalid]] <- "undefined"
+          special <- invalid & tree_fit$status %in%
+            c("unidentifiable", "unbounded_likelihood", "unrepresentable_lambda_bound")
+          status[idx[special]] <- tree_fit$status[special]
+          notes[idx[tree_fit$status == "unidentifiable"]] <-
+            "The tree covariance is independent of lambda."
+          notes[idx[tree_fit$status == "unbounded_likelihood"]] <-
+            "The profile likelihood diverges at the singular upper boundary."
+          notes[idx[tree_fit$status == "unrepresentable_lambda_bound"]] <-
+            "The tree's lambda search bound exceeds double range."
         }
         if (lambda_profile && !is.null(tree_fit$profile_lambda) &&
             !is.null(tree_fit$profile_logLik)) {
@@ -783,14 +803,21 @@ fast_signal <- function(tree, data = NULL, method = NULL, ..., x = NULL,
               logL = profile_logL[, j],
               stringsAsFactors = FALSE
             )
+            local_profile <- tree_fit$profile_local[[j]]
+            if (!is.null(local_profile)) {
+              profile <- rbind(profile, local_profile)
+              profile <- profile[order(profile$lambda), , drop = FALSE]
+              rownames(profile) <- NULL
+            }
             ci <- .lambda_profile_ci(
               profile = profile,
               lambda_hat = lambda_tree[[col]],
               logL_hat = logL_tree[[col]],
-              loglik = function(z) fast_lambda_tree_fixed_cpp(
-                group$compiled_tree, Xg[, j, drop = FALSE], z,
-                trait_chunk = 1L, n_threads = 1L
-              )$logLik[1L, 1L]
+              loglik = function(z) {
+                if (isTRUE(z == lambda_tree[[col]])) return(logL_tree[[col]])
+                fast_lambda_tree_fixed_cpp(group$compiled_tree, Xg[, j, drop = FALSE], z,
+                  trait_chunk = 1L, n_threads = 1L)$logLik[1L, 1L]
+              }
             )
             lambda_profile_list[[col]] <- profile
             lambda_CI_lower_fast[col] <- ci[["lower"]]
@@ -1048,7 +1075,7 @@ fast_signal <- function(tree, data = NULL, method = NULL, ..., x = NULL,
   # h_tip - lambda * h_parent >= 0; on exact ultrametric trees this is the
   # usual phytools bound.
   out <- min(depth[tree$edge[terminal, 2]] / parent_height[terminal])
-  if (!is.finite(out) || out <= 0) 1 else out
+  if (out <= 0) 1 else out
 }
 
 # Dense fallback for numerically near-constant traits. This mirrors the
@@ -1146,7 +1173,8 @@ fast_signal <- function(tree, data = NULL, method = NULL, ..., x = NULL,
     }
     if (delta[i] == 0) return(lambda[i])
     if (delta[j] == 0) return(lambda[j])
-    if (!is.null(loglik)) {
+    tol <- 1e-12 * max(1, abs(lambda[c(i, j)]))
+    if (!is.null(loglik) && abs(lambda[j] - lambda[i]) > tol) {
       # Refine only existing brackets: this cannot discover unsampled modes.
       # uniroot's default tolerance is too coarse near a sharp boundary peak.
       root <- tryCatch(stats::uniroot(
@@ -1157,7 +1185,7 @@ fast_signal <- function(tree, data = NULL, method = NULL, ..., x = NULL,
           }
           value
         }, interval = lambda[c(i, j)], f.lower = delta[i], f.upper = delta[j],
-        tol = 1e-12 * max(1, abs(lambda[c(i, j)])),
+        tol = tol,
         maxiter = 1000L, check.conv = TRUE
       )$root, error = function(e) NA_real_)
       if (is.finite(root)) return(root)
@@ -1165,7 +1193,24 @@ fast_signal <- function(tree, data = NULL, method = NULL, ..., x = NULL,
               call. = FALSE)
     }
     if (delta[i] == delta[j]) return(mean(lambda[c(i, j)]))
-    lambda[i] - delta[i] * (lambda[j] - lambda[i]) / (delta[j] - delta[i])
+    width <- lambda[j] - lambda[i]
+    numerator <- delta[i] * width
+    denominator <- delta[j] - delta[i]
+    if (is.finite(numerator) && abs(numerator) >= .Machine$double.xmin &&
+        is.finite(denominator)) {
+      point <- lambda[i] - numerator / denominator
+      if (point >= lambda[i] && point <= lambda[j]) return(point)
+    }
+    # Scale the distances to the cutoff, then step from the nearer endpoint.
+    # Adding the full rounded width can overflow next to the largest double.
+    weights <- abs(delta[c(i, j)])
+    weights <- weights / max(weights)
+    total <- sum(weights)
+    if (weights[1L] <= weights[2L]) {
+      lambda[i] + width * (weights[1L] / total)
+    } else {
+      lambda[j] - width * (weights[2L] / total)
+    }
   }
   lower <- vapply(starts, function(i) {
     if (i == 1L) lambda[i] else crossing(i - 1L, i)
@@ -1241,11 +1286,10 @@ fast_signal <- function(tree, data = NULL, method = NULL, ..., x = NULL,
     return(out)
   }
   permutations <- as.matrix(permutations)
-  if (!is.numeric(permutations) || any(!is.finite(permutations)) ||
+  if (!is.numeric(permutations) || is.complex(permutations) || any(!is.finite(permutations)) ||
       any(permutations != floor(permutations))) {
     stop("permutations must contain finite integer indices.", call. = FALSE)
   }
-  storage.mode(permutations) <- "integer"
   if (nrow(permutations) != nsim) {
     stop("permutations must have exactly nsim rows.", call. = FALSE)
   }
@@ -1253,11 +1297,11 @@ fast_signal <- function(tree, data = NULL, method = NULL, ..., x = NULL,
     stop("permutations must have one column per retained species.",
          call. = FALSE)
   }
-  if (anyNA(permutations) || any(permutations < 1L) ||
-      any(permutations > n)) {
+  if (any(permutations < 1L) || any(permutations > n)) {
     stop("permutations must contain 1-based indices in 1:n.",
          call. = FALSE)
   }
+  storage.mode(permutations) <- "integer"
   duplicated_row <- vapply(
     seq_len(nrow(permutations)),
     function(i) anyDuplicated(permutations[i, ]) > 0L,

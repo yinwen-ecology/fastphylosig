@@ -79,3 +79,31 @@ test_that('approximately ultrametric lambda upper bound never makes a terminal e
   legacy_upper <- max(depths[tree$edge[,2]]) / max(depths[tree$edge[,1]])
   expect_gt(legacy_upper,upper)
 })
+test_that("lambda distinguishes a positive unrepresentable offset from zero", {
+  tree <- ape::read.tree(text = "((a:1,b:1):1,(c:1,d:1):1);")
+  edge <- tree$edge
+  lengths <- ifelse(edge[, 2L] <= 4L, 2^-400, 2^800)
+  X <- matrix(c(-2, -2, 3, 3), ncol = 1L)
+  core <- compile_tree_cpp(edge, lengths, 4L)
+
+  # Both sister contrasts vanish at the mathematical bound 1 + 2^-1200.
+  # At the literal cap of one the terminal branches are still positive.
+  unbounded <- fast_lambda_tree_optimize_cpp(core, X)
+  expect_identical(unbounded$status, "unbounded_likelihood")
+  expect_identical(unbounded$logLik, Inf)
+  capped <- fast_lambda_tree_optimize_cpp(core, X, max_lambda = 1)
+  expect_true(capped$valid)
+  expect_true(is.finite(capped$logLik))
+
+  unequal <- lengths
+  unequal[edge[, 2L] %in% c(2L, 4L)] <- 2^-399
+  core_unequal <- compile_tree_cpp(edge, unequal, 4L)
+  expect_true(fast_lambda_tree_optimize_cpp(core_unequal, X)$valid)
+
+  # A single pinned tip per cherry leaves a positive sister contrast at one.
+  lengths[edge[, 2L] %in% c(1L, 3L)] <- 0
+  core_single <- compile_tree_cpp(edge, lengths, 4L)
+  single <- fast_lambda_tree_optimize_cpp(core_single, X)
+  expect_true(single$valid)
+  expect_true(is.finite(single$logLik))
+})

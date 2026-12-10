@@ -77,6 +77,13 @@ test_that("D rejects an internal single-child node at the R boundary", {
   )
 })
 
+test_that("an empty native D batch returns no contrasts for a polytomy", {
+  tree <- ape::reorder.phylo(ape::read.tree(text = "((a:1,b:2,c:1):3,d:2);"), "pruningwise")
+  empty <- phylo_d_sums_cpp(matrix(numeric(), nrow = 4L, ncol = 0L),
+    tree$edge, tree$edge.length, 4L)
+  expect_length(empty, 0L)
+})
+
 test_that("D canonicalizes a representation-only noncanonical structural root", {
   skip_if_not_installed("ape")
   tree <- list(

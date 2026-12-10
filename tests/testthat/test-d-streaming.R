@@ -30,14 +30,20 @@ test_that("streaming D retains only O(nsim) contrast sums when requested", {
   tree <- ape::reorder.phylo(ape::rtree(15), "pruningwise")
   edge <- matrix(as.integer(tree$edge), ncol = 2L)
   states <- rep(0:1, length.out = 15L)
-  streamed <- fastphylosig:::phylo_d_stream_cpp(
+  run <- function(threads) fastphylosig:::phylo_d_stream_cpp(
     observed = states, edge = edge, edge_length = tree$edge.length,
-    n_tip = 15L, nsim = 96L, prop_state1 = mean(states == 0),
-    chunk_size = 64L, return_sim = TRUE
+    n_tip = 15L, nsim = 129L, prop_state1 = mean(states == 0),
+    chunk_size = 64L, return_sim = TRUE, n_threads = threads
   )
+  initial_seed <- .Random.seed
+  streamed <- run(1L)
+  final_seed <- .Random.seed
+  assign(".Random.seed", initial_seed, envir = .GlobalEnv)
+  expect_identical(run(2L), streamed)
+  expect_identical(.Random.seed, final_seed)
 
-  expect_length(streamed$random, 96L)
-  expect_length(streamed$brownian, 96L)
+  expect_length(streamed$random, 129L)
+  expect_length(streamed$brownian, 129L)
   expect_equal(streamed$mean_random, mean(streamed$random), tolerance = 1e-12)
   expect_equal(streamed$mean_brownian, mean(streamed$brownian),
                tolerance = 1e-12)
@@ -103,4 +109,30 @@ test_that("D streaming preserves branch-length validation", {
                          return_sim = FALSE, verbose = FALSE),
     "zero"
   )
+})
+
+test_that("D streaming validates the binary pruning order before simulation", {
+  tree <- ape::reorder.phylo(
+    ape::read.tree(text = "((a:1,b:2):1,(c:3,d:4):2);"), "pruningwise"
+  )
+  fit <- function(edge) phylo_d_stream_cpp(c(0, 1, 0, 1), edge, rep(1, 6L), 4L, 5L, .5)
+  fit_sums <- function(edge) phylo_d_sums_cpp(matrix(c(0, 1, 0, 1), ncol = 1L),
+                                               edge, rep(1, 6L), 4L)
+  brownian <- function(edge) brownian_tree_threshold_cpp(edge, rep(1, 6L), 4L, 5L, .5)
+  set.seed(7630)
+  seed <- .Random.seed
+  reversed <- order(tree$edge[, 1L] == 5L, decreasing = TRUE)
+  expect_error(fit(tree$edge[reversed, , drop = FALSE]), "pruning order")
+  expect_error(fit_sums(tree$edge[reversed, , drop = FALSE]), "pruning order")
+  duplicate <- tree$edge
+  duplicate[duplicate[, 2L] == 3L, 2L] <- 2L
+  expect_error(fit(duplicate), "each non-root node as a child exactly once")
+  expect_error(fit_sums(duplicate), "each non-root node as a child exactly once")
+  expect_error(brownian(duplicate), "duplicate child")
+  disconnected <- rbind(c(5L, 1L), c(5L, 2L), c(6L, 7L), c(6L, 3L),
+                        c(7L, 6L), c(7L, 4L))
+  expect_error(fit(disconnected), "pruning order")
+  expect_error(fit_sums(disconnected), "pruning order")
+  expect_error(brownian(disconnected), "disconnected")
+  expect_identical(.Random.seed, seed)
 })

@@ -10,6 +10,7 @@
 
 #include <Rcpp.h>
 #include "k_scale.h"
+#include "gls_mean.h"
 
 #include <algorithm>
 #include <cmath>
@@ -134,11 +135,15 @@ TreeArrays parse_tree(const Rcpp::List& compiled) {
   if (n_tip < 2 || n_total <= n_tip) {
     Rcpp::stop("compiled_tree must contain at least two tips and one internal node.");
   }
+  if (n_total == std::numeric_limits<int>::max()) {
+    Rcpp::stop("tree has too many nodes for an integer representation.");
+  }
 
   SEXP root_sexp = first_field(compiled, "root");
   int root = 0;
   if (root_sexp != R_NilValue) {
     const int root_raw = scalar_integer(root_sexp, "compiled_tree$root", false);
+    if (root_raw < 0) Rcpp::stop("compiled_tree$root is out of range.");
     // Canonical compiled trees use one-based node ids; an explicit CSR list
     // may use zero-based ids (root == 0 is unambiguous).
     root = root_raw == 0 ? 0 : root_raw - 1;
@@ -172,15 +177,11 @@ TreeArrays parse_tree(const Rcpp::List& compiled) {
   }
   std::vector<int> child_ptr(static_cast<std::size_t>(n_total + 1));
   for (int i = 0; i <= n_total; ++i) {
-    child_ptr[static_cast<std::size_t>(i)] =
-      ptr_zero_based ? raw_ptr[static_cast<std::size_t>(i)]
-                     : raw_ptr[static_cast<std::size_t>(i)] - 1;
-    if (child_ptr[static_cast<std::size_t>(i)] < 0 ||
-        child_ptr[static_cast<std::size_t>(i)] > n_total - 1 ||
-        (i > 0 && child_ptr[static_cast<std::size_t>(i)] <
-                    child_ptr[static_cast<std::size_t>(i - 1)])) {
+    const long long offset = static_cast<long long>(raw_ptr[i]) - !ptr_zero_based;
+    if (offset < 0 || offset > n_total - 1 || (i > 0 && offset < child_ptr[i - 1])) {
       Rcpp::stop("compiled_tree child_ptr is not monotone and in range.");
     }
+    child_ptr[i] = static_cast<int>(offset);
   }
   if (child_ptr.back() != n_total - 1) {
     Rcpp::stop("compiled_tree child_ptr does not span all edges.");
@@ -195,13 +196,11 @@ TreeArrays parse_tree(const Rcpp::List& compiled) {
   }
   std::vector<int> children(raw_children.size());
   for (std::size_t i = 0; i < raw_children.size(); ++i) {
-    const int child = children_zero_based
-      ? raw_children[i]
-      : raw_children[i] - 1;
+    const long long child = static_cast<long long>(raw_children[i]) - !children_zero_based;
     if (child < 0 || child >= n_total) {
       Rcpp::stop("compiled_tree children contain an out-of-range node.");
     }
-    children[i] = child;
+    children[i] = static_cast<int>(child);
   }
 
   SEXP branch_sexp = first_field(
@@ -529,11 +528,38 @@ struct KFactors {
   // Immutable edge weights and normalization shared by all BM blocks.
   std::vector<double> outgoing;
   double sum_inv, normalization;
+  bool stable;
+  fastphylosig::GaussianContrasts contrasts;
+  std::size_t crown_index;
+  fastphylosig::ScaledMagnitude wide_normalization;
 };
 struct KWorkspace {
   std::vector<double> message, state, baseline, delta;
+  std::vector<fastphylosig::ContrastMean> contrast_means;
 };
 KFactors prepare_k_factors(const TreeArrays& tree) {
+  const std::size_t crown_index = fastphylosig::k_crown_index(tree);
+  const bool wide_variances = std::any_of(tree.branch.begin(), tree.branch.end(),
+    fastphylosig::needs_wide_variance<double>);
+  if (wide_variances || fastphylosig::k_needs_stable_contrasts(tree, crown_index)) {
+    KFactors out{{}, 0, 0, true, {}, crown_index, {}};
+    const int crown = tree.preorder[crown_index];
+    const bool valid = wide_variances ? out.contrasts.prepare_wide(tree, tree.branch, crown) :
+      out.contrasts.prepare(tree, tree.branch, crown);
+    if (!valid)
+      Rcpp::stop("the Brownian-tree K contrast variance is not finite and positive.");
+    if (wide_variances) {
+      out.wide_normalization = fastphylosig::k_wide_contrast_normalization(tree, out.contrasts, crown_index);
+      if (!(out.wide_normalization.fraction > 0) || !std::isfinite(out.wide_normalization.fraction))
+        Rcpp::stop("the Brownian-tree K normalization is not finite and positive.");
+      return out;
+    }
+    out.sum_inv = static_cast<double>(1.0L / out.contrasts.root_variance);
+    out.normalization = fastphylosig::k_contrast_normalization(tree, out.contrasts, crown_index);
+    if (!std::isfinite(out.normalization) || out.normalization <= 0)
+      Rcpp::stop("the Brownian-tree K normalization is not finite and positive.");
+    return out;
+  }
   std::vector<double> outgoing;
   compute_edge_weights(tree, outgoing);
   const double sum_inv = sum_inv_one(tree, outgoing);
@@ -554,7 +580,7 @@ KFactors prepare_k_factors(const TreeArrays& tree) {
     Rcpp::stop("the Brownian-tree K normalization is not finite and positive.");
   }
 
-  return KFactors{std::move(outgoing), sum_inv, norm_const};
+  return KFactors{std::move(outgoing), sum_inv, norm_const, false, {}, crown_index, {}};
 }
 void validate_k_matrix(const TreeArrays& tree, const Rcpp::NumericMatrix& X,
     const int trait_chunk) {
@@ -589,6 +615,20 @@ KResult evaluate_k(const TreeArrays& tree, const KFactors& factors,
   Rcpp::NumericVector numerator(diagnostics ? p : 0);
   Rcpp::NumericVector denominator(diagnostics ? p : 0);
   Rcpp::NumericVector kval(p);
+  if (factors.stable) {
+    for (int j = 0; j < p; ++j) {
+      long double a, num, den;
+      kval[j] = fastphylosig::k_from_contrasts(tree, factors.contrasts,
+        [&](int i) { return static_cast<long double>(X(i, j)); },
+        norm_const, factors.wide_normalization, workspace.contrast_means, a, num, den);
+      if (diagnostics) {
+        means[j] = static_cast<double>(a);
+        numerator[j] = static_cast<double>(num);
+        denominator[j] = static_cast<double>(den);
+      }
+    }
+    return KResult{kval, means, numerator, denominator};
+  }
 
   const int chunk_limit = std::max(1, std::min(trait_chunk, p));
   for (int col0 = 0; col0 < p; col0 += chunk_limit) {
@@ -704,27 +744,54 @@ KResult evaluate_k(const TreeArrays& tree, const KFactors& factors,
 
 // [[Rcpp::export]]
 Rcpp::List fast_k_tree_batch_cpp(const Rcpp::List& compiled_tree,
-    const Rcpp::NumericMatrix& X, const int trait_chunk = 64) {
+    const Rcpp::NumericMatrix& X, const int trait_chunk = 64,
+    const bool report_diagnostics = true) {
   TreeArrays tree = parse_tree(compiled_tree);
   validate_k_matrix(tree, X, trait_chunk);
   const int branch_exponent = fastphylosig::normalize_k_tree(tree);
   std::vector<int> trait_exponents;
-  const Rcpp::NumericMatrix scaled = fastphylosig::normalize_k_traits(X, trait_exponents);
+  std::vector<double> magnitudes;
+  const Rcpp::NumericMatrix scaled = fastphylosig::normalize_k_traits(X, trait_exponents,
+    report_diagnostics ? &magnitudes : nullptr);
   const KFactors factors = prepare_k_factors(tree);
   KWorkspace workspace;
+  if (!report_diagnostics)
+    return Rcpp::List::create(Rcpp::Named("K") =
+      evaluate_k<false>(tree, factors, scaled, trait_chunk, workspace).k);
   KResult fitted = evaluate_k<true>(tree, factors, scaled, trait_chunk, workspace);
+  const bool wide_variances = factors.contrasts.uses_wide_variances();
+  const long double log2 = wide_variances ? std::log(2.0L) : 0;
   for (int j = 0; j < X.ncol(); ++j) {
-    fitted.means[j] = std::scalbn(fitted.means[j], trait_exponents[j]);
-    fitted.numerator[j] = std::scalbn(fitted.numerator[j], 2*trait_exponents[j]);
-    fitted.denominator[j] = std::scalbn(fitted.denominator[j], 2*trait_exponents[j]-branch_exponent);
+    const int trait_exponent = trait_exponents[j];
+    fitted.means[j] = std::scalbn(fitted.means[j], trait_exponent);
+    if (fastphylosig::gls_mean_needs_recovery(fitted.means[j], magnitudes[j]))
+      fitted.means[j] = fastphylosig::recover_gls_mean(tree,
+        [&](int node) { return tree.branch[node]; },
+        [&](int tip) { return X(tip, j); }, fitted.means[j]);
+    const int num_exponent = 2 * trait_exponent;
+    const int den_exponent = num_exponent - branch_exponent;
+    if (wide_variances) {
+      fitted.numerator[j] = static_cast<double>(std::exp(fitted.numerator[j] + num_exponent * log2));
+      fitted.denominator[j] = static_cast<double>(std::exp(fitted.denominator[j] + den_exponent * log2));
+    } else {
+      fitted.numerator[j] = std::scalbn(fitted.numerator[j], num_exponent);
+      fitted.denominator[j] = std::scalbn(fitted.denominator[j], den_exponent);
+    }
   }
+  const double sum_inv = wide_variances ?
+    static_cast<double>((fastphylosig::ScaledMagnitude::from(1) /
+      factors.contrasts.wide_root_variance).value(-branch_exponent)) :
+    std::scalbn(factors.sum_inv, -branch_exponent);
+  const double normalization = wide_variances ?
+    static_cast<double>(factors.wide_normalization.value(branch_exponent)) :
+    std::scalbn(factors.normalization, branch_exponent);
   return Rcpp::List::create(
     Rcpp::Named("K") = fitted.k,
     Rcpp::Named("gls_mean") = fitted.means,
     Rcpp::Named("numerator") = fitted.numerator,
     Rcpp::Named("denominator") = fitted.denominator,
-    Rcpp::Named("sum_inv") = std::scalbn(factors.sum_inv, -branch_exponent),
-    Rcpp::Named("normalization") = std::scalbn(factors.normalization, branch_exponent)
+    Rcpp::Named("sum_inv") = sum_inv,
+    Rcpp::Named("normalization") = normalization
   );
 }
 
@@ -750,7 +817,10 @@ Rcpp::NumericVector heterogeneity_bm_k_cpp(const Rcpp::List& compiled_tree,
     const int width = std::min(block, nsim - first);
     Rcpp::NumericMatrix draw(tree.n_tip, width);
     for (int j = 0; j < width; ++j) {
-      for (std::size_t i = 1; i < tree.preorder.size(); ++i) {
+      // Shared stem increments cancel in K. Consume those draws in the
+      // original order while simulating descendants relative to the crown.
+      for (std::size_t i = 1; i <= factors.crown_index; ++i) R::rnorm(0.0, 1.0);
+      for (std::size_t i = factors.crown_index + 1; i < tree.preorder.size(); ++i) {
         const int node = tree.preorder[i];
         const double increment = R::rnorm(0.0, 1.0) * scale[node];
         values[node] = values[tree.parent[node]] + increment;

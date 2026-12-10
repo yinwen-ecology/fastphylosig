@@ -112,3 +112,30 @@ test_that("pooled ML and REML reference resolves narrow boundary modes", {
     }
   }
 })
+test_that("a narrow upper-bound lambda peak is resolved in local coordinates", {
+  tree <- ape::read.tree(text = paste0(
+    "(((t5:1928.9262748211293,t2:21.366731086440314):1.6083425593283793,",
+    "t1:0.0008195141998542227):0.0064508018425991995,",
+    "(t3:0.00078504696280282701,t4:0.0093442450098726489):102.82073935742841);"))
+  x <- c(t5 = -.0172550991990037, t2 = 150.83125012634, t1 = 1.49952605325675,
+         t3 = .0490635293905994, t4 = -3.84001189087075)
+  C <- ape::vcv.phylo(tree)[names(x), names(x)]
+  ell <- function(lambda) {
+    S <- lambda * C
+    diag(S) <- diag(C)
+    R <- chol(S)
+    z <- forwardsolve(t(R), cbind(1, x))
+    mu <- sum(z[, 1L] * z[, 2L]) / sum(z[, 1L]^2)
+    s2 <- mean((z[, 2L] - mu * z[, 1L])^2)
+    -.5 * length(x) * (1 + log(2 * pi * s2)) - sum(log(diag(R)))
+  }
+  expected <- optimize(ell, c(.99965, .99984), maximum = TRUE, tol = 1e-11)
+  set.seed(472L)
+  seed <- .Random.seed
+  fit <- fast_lambda(tree, x, test = TRUE, lambda_profile = FALSE, progress = FALSE)
+  expect_lt(abs(fit$lambda - expected$maximum), 1e-7)
+  expect_lt(abs(fit$logL - expected$objective), 1e-8)
+  expect_equal(fit$P, pchisq(2 * (expected$objective - ell(0)), 1, lower.tail = FALSE),
+               tolerance = 1e-8)
+  expect_identical(.Random.seed, seed)
+})

@@ -134,7 +134,8 @@ test_that("binary single-state, non-finite, and too-few traits retain notes", {
     single_state = rep(0, n),
     valid = rep(0:1, length.out = n),
     too_few = c(0, rep(NA_real_, n - 1L)),
-    infinite = c(rep(0:1, length.out = n - 1L), Inf)
+    infinite = c(rep(0:1, length.out = n - 1L), Inf),
+    sparse_nan = c(0, NaN, rep(NA_real_, n - 2L))
   )
   dimnames(X) <- list(tree$tip.label, colnames(X))
 
@@ -153,6 +154,9 @@ test_that("binary single-state, non-finite, and too-few traits retain notes", {
   expect_equal(fit$status[[1L]], "invalid_trait")
   expect_equal(fit$status[[3L]], "insufficient_data")
   expect_equal(fit$status[[4L]], "invalid_trait")
+  expect_equal(fit$status[[5L]], "invalid_trait")
+  expect_match(fit$message[[5L]], "non-finite", fixed = TRUE)
+  expect_equal(fit$n_species[[5L]], fit$n_species[[3L]])
   expect_true(is.na(fit$D_fast[[1L]]))
 
   scalar <- suppressMessages(fast_d(

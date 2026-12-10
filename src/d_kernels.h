@@ -6,8 +6,32 @@
 #include <cmath>
 #include <limits>
 #include <vector>
+#include "numeric_utils.h"
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace fastphylosig {
+
+inline void normalize_d_lengths(double* branch, std::size_t size) {
+  if (size == 0) return;
+  const double largest = *std::max_element(branch, branch + size);
+  if (!(largest > 0) || !std::isfinite(largest)) return;
+  const int exponent = std::ilogb(largest);
+  if (exponent >= -128 && exponent <= 128) return;
+  for (std::size_t i = 0; i < size; ++i)
+    if (!exact_normal_branch_scale(branch[i], exponent)) return;
+  for (std::size_t i = 0; i < size; ++i) branch[i] = std::scalbn(branch[i], -exponent);
+}
+
+inline double d_harmonic_variance(double a, double b) {
+  const double product = a * b, sum = a + b;
+  if (std::isfinite(product) && std::isfinite(sum) &&
+      product >= std::numeric_limits<double>::min()) return product / sum;
+  const double smaller = std::min(a, b);
+  return smaller / (1.0 + smaller / std::max(a, b));
+}
 
 // Trait-independent PIC factors shared by fast_d's scalar/batch paths and
 // heterogeneity. Retain each path's established floating-point convention:
@@ -21,6 +45,7 @@ class DContrasts {
       const std::vector<double>& branch, Arithmetic arithmetic = reciprocal)
       : nt_(nt), nn_(nn), arithmetic_(arithmetic) {
     std::vector<double> variance = branch;
+    if (!variance.empty()) normalize_d_lengths(variance.data(), variance.size());
     for (int node : post) if (node >= nt) {
       const int a = left[node], b = right[node];
       nodes_.push_back(node); left_.push_back(a); right_.push_back(b);
@@ -31,7 +56,10 @@ class DContrasts {
       if (arithmetic == scaled) {
         const double scale = std::max(va, vb), x = va/scale, y = vb/scale;
         w0_.push_back(y/(x+y)); w1_.push_back(1-w0_.back()); denom_.push_back(1);
-        variance[node] += scale*x*y/(x+y);
+        // The normalized weights can round to zero before multiplication by
+        // scale, even when the variance inherited by the parent is positive.
+        variance[node] += std::isnormal(std::min(x, y)) ?
+          scale*x*y/(x+y) : d_harmonic_variance(va, vb);
       } else {
         const double wa = 1/va, wb = 1/vb, precision = wa+wb;
         if (std::isfinite(precision)) {
@@ -45,11 +73,7 @@ class DContrasts {
         }
         // Preserve ordinary-scale rounding, but avoid an overflowing product
         // (or an underflowing/subnormal one) in the harmonic variance.
-        const double product = va*vb, sum = va+vb;
-        const double smaller = std::min(va, vb), larger = std::max(va, vb);
-        variance[node] += std::isfinite(product) && std::isfinite(sum) &&
-          product >= std::numeric_limits<double>::min()
-          ? product/sum : smaller/(1.0+smaller/larger);
+        variance[node] += d_harmonic_variance(va, vb);
       }
     }
   }
@@ -91,16 +115,25 @@ class DContrasts {
     return static_cast<double>(total);
   }
 
-  std::vector<double> batch(const double* tips, int ncol, int n_threads) const {
-    std::vector<double> work(static_cast<size_t>(nn_)*ncol), sums(ncol);
+  std::vector<double> batch(const double* tips, int ncol, int n_threads,
+                            std::vector<double>& work) const {
+    std::vector<double> sums(ncol);
 #ifdef _OPENMP
-    const int threads = std::max(1, n_threads);
-#pragma omp parallel for num_threads(threads) if (threads > 1 && ncol > 1) schedule(static)
+    const int threads = std::max(1, std::min(n_threads, ncol));
+    if (threads > 1) {
+      work.resize(static_cast<size_t>(nn_) * threads);
+#pragma omp parallel for num_threads(threads) schedule(static)
+      for (int j = 0; j < ncol; ++j)
+        sums[j] = sum(tips + static_cast<size_t>(nt_) * j,
+                      work.data() + static_cast<size_t>(nn_) * omp_get_thread_num());
+      return sums;
+    }
 #else
     (void)n_threads;
 #endif
+    work.resize(nn_);
     for (int j = 0; j < ncol; ++j)
-      sums[j] = sum(tips+static_cast<size_t>(nt_)*j, work.data()+static_cast<size_t>(nn_)*j);
+      sums[j] = sum(tips + static_cast<size_t>(nt_) * j, work.data());
     return sums;
   }
 

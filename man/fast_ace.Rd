@@ -7,9 +7,10 @@ fast_ace(x, phy = NULL, type = "discrete", method = "ML", CI = TRUE,
   prepared = NULL, progress = interactive())
 }
 \arguments{
-\item{x}{Categorical trait vector with one value per tip. Names, when present,
-must be unique and have exactly the same species set as \code{phy$tip.label};
-their order may differ and values are reordered to tree-tip order.}
+\item{x}{Categorical trait vector or one-column matrix with one value per tip.
+Names on a vector or row names on a matrix must be unique and match the
+species in \code{phy$tip.label}. Values are reordered by species when names
+are supplied. Unnamed values follow tree-tip order.}
 \item{phy}{A rooted, fully dichotomous \code{"phylo"} object with finite,
 strictly positive branch lengths.}
 \item{type}{Currently only \code{"discrete"} is supported.}
@@ -48,6 +49,16 @@ normalized and inside [0,1]. Only machine-scale boundary excursions may be
 clipped and renormalized; material invalidity triggers a stable recomputation
 or an explicit failure. These abnormal paths can change estimates; no random
 starts or random numerical recovery are used.
+Equivalent likelihoods can be reported with a converged recovery fit.
+Optimizer starts and rate vectors in diagnostic output use the supplied tree's
+inverse branch-length units.
+
+Three-state ARD checks whether any root state can reach all observed tip
+states. Short or long branch exposures use a stochastic matrix exponential
+when spectral subtraction or eigenvalue error would lose accuracy. If
+positive likelihood products would underflow, pruning uses log probabilities.
+At extreme log-likelihood magnitudes, ancestral probabilities can be
+unavailable when the working precision cannot resolve their odds.
 
 Likelihood-only fits (\code{CI = FALSE}, including Delta's internal ACE fits)
 reuse a private native workspace. Sufficiently large uncached branch-length
@@ -79,7 +90,12 @@ likelihoods. In the full-tree downpass, a child's contribution for each parent
 state is \eqn{P L}, where \eqn{P = \exp(Qt)} has parent states in rows. Impossible
 ARD parent states with zero posterior and zero child contribution send zero
 messages. A positive posterior with zero contribution remains a failure.
-ER retains its existing floating-point arithmetic and Delta random stream.
+ER and ARD use the observed tip partition to choose a stable computational
+state order and restore the original labels on output. ER fits near the
+independent-state likelihood plateau are flagged in
+\code{diagnostics$rate_identification}. Extreme common branch-length units
+are normalized before fitting, and rates and standard errors are returned
+in the input units when representable.
 
 The deviance objective is negative twice log likelihood, so its Hessian divided
 by two is the observed information. Returned rate standard errors account for

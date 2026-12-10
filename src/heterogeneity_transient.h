@@ -75,7 +75,8 @@ inline T decay(const T& u,double t,double t0) {
   out.box=power(u.box,alpha);out.finish();return out;
 }
 inline I logmean_point(double v) {
-  if(v==0)return I(0);if(v==1)return I(1);
+  if (v == 0) return I(0);
+  if (v == 1) return I(1);
   I log=hetero_bounds::logpoint(v);
   return hetero_bounds::prob(hetero_bounds::divpos(hetero_bounds::prob(hetero_bounds::sub(I(1),I(v))),I(-log.hi,-log.lo)));
 }

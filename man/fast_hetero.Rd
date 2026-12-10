@@ -145,7 +145,8 @@ Their validity only covers that predeclared domain. \code{reference_fit} and
 
 \item{clade_test}{Calculate each crown's ordinary signal test (default FALSE).
 These probabilities do not test differences between crowns. D reuses the
-normalization draws; K/lambda/Delta use their specialist test conventions.
+normalization draws with inclusive Monte Carlo tails; K/lambda/Delta use
+their specialist test conventions.
 Only estimable crowns meeting \code{min_tips} receive probabilities.}
 
 \item{clade_nsim}{Number of K/Delta local randomizations, at least 1; defaults
@@ -165,6 +166,9 @@ state composition for D/Delta and local/overall contrasts when requested;
 \code{heterogeneity} separates descriptive \code{dispersion}, \code{local_global_deviation},
 and the reference \code{test_statistic}/\code{statistic} with \code{P_heterogeneity}.
 D contrasts use local minus overall, without taking logarithms of D.
+For D, \code{q_common} is the fitted rate per branch-length unit and
+\code{log_q_common} is its natural logarithm. \code{q_common_status} distinguishes
+the independence limit from a finite rate outside double precision range.
 \code{plot()} draws the clade estimates for one trait.
 \code{plot(fit, tree = tree)} colours the selected crowns on the supplied tree.
 \code{overall} contains complete-tree estimates and optional signal tests when
@@ -200,6 +204,9 @@ Lambda uses a parametric bootstrap under a fitted shared lambda Gaussian
 model, with a separate profiled mean and diffusion variance for each crown.
 Location/scale invariance permits unit-variance, zero-mean simulations.
 The common lambda domain is the intersection of the crown-specific domains.
+Crowns with unidentifiable lambda or an unbounded likelihood are kept in the
+clade table and excluded from dispersion and calibration. At least two finite
+lambda estimates are required for the heterogeneity test.
 The null is common lambda measured from each retained crown root, not
 common lambda on the complete tree. On an ultrametric tree with crown
 height h and ancestral depth s, whole-tree lambda in \verb{[0,1]} induces the
@@ -227,6 +234,11 @@ a fixed orientation preserve binary-label invariance. The positive rate
 domain starts at 1e-8 divided by the mean crown branch length; infinity is
 the independent-state endpoint. D testing supports up to 1000 observed tips
 per crown; its count probabilities require more work than linear pruning.
+If an estimable crown exceeds this limit, the trait retains its local D
+estimates and requested local signal tests. Its heterogeneity test is marked
+\code{unsupported_crown_size}. D and Delta batches mark traits with
+non-finite values other than NA as \code{invalid_trait}. D batches use
+the same status for traits with more than two observed states.
 The ER reference is a new
 model-reference heterogeneity extension, not the original D signal test.
 D requires strictly positive, bifurcating crowns. Small or strongly
@@ -259,7 +271,9 @@ evidence of rate shifts. Analysis-owned ACE scratch is bounded by
 \code{options(fastphylosig.ace_cache_bytes = 64 * 1024^2)}; zero disables
 cross-fit caching. Active fits and allocator overhead are outside this bound.
 ARD Delta uses the corrected ACE downpass since 0.3.5. Local/overall
-estimates and experimental tests can differ from 0.3.4; ER is unchanged.
+estimates and experimental tests can differ from 0.3.4. Since 0.3.7,
+ER fits use the same internal state order after relabelling, so Delta
+estimates and the subsequent RNG state can differ from earlier versions.
 The historical calibration includes random/missing and unequal crowns,
 2--8 states and asymmetric models. High-state and sparse ARD reference
 inference remains exploratory; state scarcity can prevent a reference P.
@@ -351,6 +365,7 @@ the complete tree: shared ancestral increments only add clade constants.
 
 For the default plugin tests, the upper-tail probability is
 \code{(1 + sum(H_sim >= H)) / (nsim + 1)}.
+The lambda test includes ties at floating-point precision in its upper tail.
 Its Monte Carlo error is \code{sqrt(nsim * q * (1 - q)) / (nsim + 1)}, where
 \code{q = sum(H_sim >= H) / nsim}; this is separate from Delta's MCMC error.
 It tests excess dispersion relative to the stated reference, not a
@@ -394,6 +409,7 @@ K local tests reuse the scan's compiled NA groups and \code{fast_k()}'s bounded-
 memory C++ permutation path. The shared ACE tree validator runs in C++;
 its ancestral downpass defers independent row normalizations until needed,
 preserving repeated floating-point normalization and the Delta RNG stream.
+Scans check branch requirements on the crown retained for each trait.
 Scans and Delta tests share retained NA-mask workspaces. Local Delta
 randomizations shuffle only the crown data and skip unused trace diagnostics;
 observed estimates and common-Mk replicates retain their diagnostics.

@@ -1,7 +1,7 @@
 test_that("updating prepared states preserves pruning, likelihoods and RNG", {
   set.seed(202610)
   tr <- ape::rtree(64)
-  for(k in c(2L,4L,8L)) {
+  for(k in c(2L,3L,4L,8L)) {
     w <- .fast_ace_workspace(.fast_ace_tree_workspace(tr),"ARD",k)
     states <- rep(seq_len(k),length.out=64)
     ptr <- fast_ace_fit_prepare_cpp(w$edge,w$edge_length,states,w$rate$rate_index,1L)
@@ -85,5 +85,26 @@ test_that("public results omit analysis environments and native pointers", {
   expect_false(has_native(h))
   expect_identical(unserialize(serialize(h,NULL)),h)
   expect_null(attr(h$delta_control,"ace_pool"))
+})
+
+test_that("ACE validates pruning layouts and native workspace types", {
+  tree <- ape::reorder.phylo(ape::read.tree(text = "((a:1,b:2):1,(c:3,d:4):2);"),
+                             "postorder")
+  x <- c(1L, 1L, 2L, 2L)
+  index <- .fast_ace_rate_index("ER", 2L)$rate_index
+  bad <- tree$edge
+  bad[1L, 2L] <- NA_integer_
+  set.seed(1471)
+  seed <- .Random.seed
+  expect_error(fast_ace_fit_prepare_cpp(bad, tree$edge.length, x, index), "as a child")
+  root_first <- order(tree$edge[, 1L] == 5L, decreasing = TRUE)
+  expect_error(fast_ace_discrete_deviance_cpp(tree$edge[root_first, ],
+    tree$edge.length[root_first], x, index, .1), "pruning order")
+  core <- compile_tree_cpp(tree$edge, tree$edge.length, 4L)
+  other <- heterogeneity_mk_prepare_cpp(core, index, .1)
+  on.exit(heterogeneity_mk_release_cpp(other))
+  expect_error(fast_ace_fit_bytes_cpp(other), "invalid ACE fit workspace")
+  expect_error(fast_ace_fit_release_cpp(other), "invalid ACE fit workspace")
+  expect_identical(.Random.seed, seed)
 })
 

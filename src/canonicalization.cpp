@@ -1,5 +1,7 @@
 #include <Rcpp.h>
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <numeric>
 #include <unordered_map>
 #include <vector>
@@ -24,6 +26,37 @@ Rcpp::IntegerVector canonical_order_bytes_cpp(const Rcpp::List& keys) {
   return order;
 }
 
+// The fingerprint serializes a big-endian uint32 count followed by
+// length-prefixed UTF-8 bytes. Write straight to the final raw vector.
+// [[Rcpp::export(rng = false)]]
+Rcpp::RawVector canonical_label_payload_cpp(const Rcpp::List& keys) {
+  if (static_cast<std::uint64_t>(keys.size()) > UINT32_MAX)
+    v2_fail("too many label byte sequences");
+  R_xlen_t size = 4;
+  for (SEXP key : keys) {
+    if (TYPEOF(key) != RAWSXP) v2_fail("labels must be encoded as raw bytes");
+    const R_xlen_t length = XLENGTH(key);
+    if (static_cast<std::uint64_t>(length) > UINT32_MAX ||
+        length > R_XLEN_T_MAX - size - 4)
+      v2_fail("label payload exceeds the encoding size limit");
+    size += 4 + length;
+  }
+  Rcpp::RawVector payload = Rcpp::no_init(size);
+  Rbyte* cursor = payload.begin();
+  const auto write_length = [&cursor](std::uint32_t value) {
+    for (int shift = 24; shift >= 0; shift -= 8)
+      *cursor++ = static_cast<Rbyte>(value >> shift);
+  };
+  write_length(static_cast<std::uint32_t>(keys.size()));
+  for (SEXP key : keys) {
+    const R_xlen_t length = XLENGTH(key);
+    write_length(static_cast<std::uint32_t>(length));
+    const Rbyte* bytes = RAW(key);
+    cursor = std::copy(bytes, bytes + length, cursor);
+  }
+  return payload;
+}
+
 // R validates source fields/UTF-8 and retains all source attributes. This
 // representation-only traversal accepts sparse internal IDs and zero lengths;
 // method-specific numerical readiness is checked separately.
@@ -32,9 +65,11 @@ Rcpp::List canonical_tree_graph_cpp(const Rcpp::IntegerMatrix& edge,
                                     const Rcpp::NumericVector& edge_length,
                                     const int n_tip, const int n_node,
                                     const Rcpp::IntegerVector& tip_order) {
+  if (n_tip < 2 || n_node < 1 || n_node > std::numeric_limits<int>::max() - n_tip)
+    v2_fail("invalid canonical graph input dimensions");
   const int total = n_tip + n_node, ne = edge.nrow();
-  if (n_tip < 2 || n_node < 1 || edge.ncol() != 2 ||
-      ne != total-1 || edge_length.size() != ne || tip_order.size() != n_tip)
+  if (edge.ncol() != 2 || ne != total-1 || edge_length.size() != ne ||
+      tip_order.size() != n_tip)
     v2_fail("invalid canonical graph input dimensions");
   std::unordered_map<int,int> lookup;
   lookup.reserve(total);
@@ -68,7 +103,7 @@ Rcpp::List canonical_tree_graph_cpp(const Rcpp::IntegerMatrix& edge,
   if (roots!=1) v2_fail("tree must have exactly one structural root");
   for (int i=n_tip; i<total; ++i) if (degrees[i]<1) v2_fail("internal nodes must have at least one child");
   std::vector<int> colour(total,0), post, stack;
-  post.reserve(total); stack.reserve(2*total+4); stack.push_back(root+1);
+  post.reserve(total); stack.reserve(total); stack.push_back(root+1);
   int stack_peak=1;
   while (!stack.empty()) {
     const int entry=stack.back(); stack.pop_back();
@@ -105,10 +140,10 @@ Rcpp::List canonical_tree_graph_cpp(const Rcpp::IntegerMatrix& edge,
   }
   Rcpp::IntegerVector canonical_id(total), preorder(total), canonical_postorder(total), postorder(total);
   for (int i=0; i<n_tip; ++i) canonical_id[i]=i+1;
-  stack.clear(); stack.push_back(root+1); int count=0, internal_id=n_tip+1;
+  stack.clear(); stack.push_back(root+1); int count=0, internal_id=n_tip;
   while (!stack.empty()) {
     const int node=stack.back()-1; stack.pop_back(); preorder[count++]=node+1;
-    if (node>=n_tip) canonical_id[node]=internal_id++;
+    if (node>=n_tip) canonical_id[node]=++internal_id;
     for (auto it=ordered[node].rbegin(); it!=ordered[node].rend(); ++it) stack.push_back(*it+1);
   }
   stack.push_back(root+1); count=0;

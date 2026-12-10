@@ -27,7 +27,8 @@ supplied it is used in place of \code{tree} after V2 integrity validation.}
 \item{trait_chunk}{Positive integer number of traits processed per C++ block.}
 \item{simulation_chunk}{Positive integer number of randomizations processed
 per streaming block.}
-\item{keep_null}{Whether to retain the full K null distribution.}
+\item{keep_null}{Whether to retain the full K null distribution. It defaults
+to \code{return_sim} and takes precedence when supplied.}
 \item{progress}{Whether to report method-level progress and elapsed runtime.}
 }
 \description{

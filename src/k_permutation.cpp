@@ -20,6 +20,7 @@
 #include "numeric_utils.h"
 #include "k_scale.h"
 #include "k_strategy.h"
+#include "gaussian_contrasts.h"
 
 #ifdef _OPENMP
 # include <omp.h>
@@ -47,6 +48,9 @@ struct Cache {
   std::vector<double> aggregate;
   double sum_inv;
   double normalization;
+  fastphylosig::ScaledMagnitude wide_normalization;
+  bool stable;
+  fastphylosig::GaussianContrasts contrasts;
 };
 
 bool has(const Rcpp::List& x, const char* name) {
@@ -116,8 +120,14 @@ Tree parse_tree(const Rcpp::List& compiled) {
     Rcpp::stop("compiled_tree is missing canonical tree-core fields.");
   }
   const int n_tip = scalar_int(compiled["n_tip"], "compiled_tree$n_tip", 2);
+  if (n_tip >= std::numeric_limits<int>::max() - 1) {
+    Rcpp::stop("tree has too many nodes for an integer representation.");
+  }
   const int n_total = scalar_int(compiled["n_total"],
                                  "compiled_tree$n_total", n_tip + 1);
+  if (n_total == std::numeric_limits<int>::max()) {
+    Rcpp::stop("tree has too many nodes for an integer representation.");
+  }
   const int root_raw = scalar_int(compiled["root"], "compiled_tree$root", 1);
   const int root = root_raw - 1;
   if (root < n_tip || root >= n_total) {
@@ -154,6 +164,7 @@ Tree parse_tree(const Rcpp::List& compiled) {
   tree.preorder.resize(static_cast<std::size_t>(n_total));
   tree.postorder.resize(static_cast<std::size_t>(n_total));
   tree.branch = branch;
+  std::vector<int> preorder_position(n_total, -1), postorder_position(n_total, -1);
   for (int i = 0; i < n_total; ++i) {
     const int par = parent_raw[static_cast<std::size_t>(i)];
     if (par < 0 || par > n_total || (i == root ? par != 0 : par == 0)) {
@@ -165,31 +176,52 @@ Tree parse_tree(const Rcpp::List& compiled) {
     if (pre < 1 || pre > n_total || post < 1 || post > n_total) {
       Rcpp::stop("compiled_tree traversal arrays contain invalid node ids.");
     }
+    if (preorder_position[pre - 1] >= 0 || postorder_position[post - 1] >= 0) {
+      Rcpp::stop("compiled_tree traversal arrays contain repeated nodes.");
+    }
+    preorder_position[pre - 1] = postorder_position[post - 1] = i;
     tree.preorder[static_cast<std::size_t>(i)] = pre - 1;
     tree.postorder[static_cast<std::size_t>(i)] = post - 1;
+  }
+  if (tree.preorder.front() != root || tree.postorder.back() != root) {
+    Rcpp::stop("compiled_tree traversal arrays do not start and end at the root.");
   }
   if (ptr_raw.front() != 1 || ptr_raw.back() != n_total) {
     Rcpp::stop("compiled_tree$child_ptr must use the canonical 1-based offsets.");
   }
   for (int i = 0; i <= n_total; ++i) {
-    const int begin = ptr_raw[static_cast<std::size_t>(i)] - 1;
+    const long long begin = static_cast<long long>(ptr_raw[i]) - 1;
     if (begin < 0 || begin > n_total - 1 ||
         (i > 0 && begin < tree.child_ptr[static_cast<std::size_t>(i - 1)])) {
       Rcpp::stop("compiled_tree$child_ptr is not monotone.");
     }
-    tree.child_ptr[static_cast<std::size_t>(i)] = begin;
+    tree.child_ptr[i] = static_cast<int>(begin);
   }
   if (tree.child_ptr.back() != n_total - 1) {
     Rcpp::stop("compiled_tree$child_ptr does not span all edges.");
   }
-  for (int i = 0; i < n_total - 1; ++i) {
-    const int child = child_raw[static_cast<std::size_t>(i)] - 1;
-    if (child < 0 || child >= n_total) {
-      Rcpp::stop("compiled_tree$children contains an invalid node id.");
-    }
-    tree.children[static_cast<std::size_t>(i)] = child;
-  }
+  std::vector<bool> child_seen(n_total, false);
   for (int node = 0; node < n_total; ++node) {
+    const int begin = tree.child_ptr[node], end = tree.child_ptr[node + 1];
+    if ((begin == end) != (node < n_tip)) {
+      Rcpp::stop("compiled_tree must have children at every internal node and none at its tips.");
+    }
+    for (int i = begin; i < end; ++i) {
+      const int id = child_raw[i];
+      if (id < 1 || id > n_total) {
+        Rcpp::stop("compiled_tree$children contains an invalid node id.");
+      }
+      const int child = id - 1;
+      if (child_seen[child] || tree.parent[child] != node) {
+        Rcpp::stop("compiled_tree children and parents do not describe a rooted tree.");
+      }
+      if (preorder_position[node] >= preorder_position[child] ||
+          postorder_position[node] <= postorder_position[child]) {
+        Rcpp::stop("compiled_tree traversal arrays do not follow branch order.");
+      }
+      child_seen[child] = true;
+      tree.children[i] = child;
+    }
     if (node != root && tree.branch[static_cast<std::size_t>(node)] <= 0.0) {
       Rcpp::stop("K tree permutation kernel requires positive non-root branches.");
     }
@@ -213,7 +245,29 @@ Tree parse_tree(const Rcpp::List& compiled) {
 }
 
 Cache build_cache(const Tree& tree) {
-  Cache cache;
+  Cache cache{};
+  const std::size_t crown_index = fastphylosig::k_crown_index(tree);
+  const bool wide_variances = std::any_of(tree.branch.begin(), tree.branch.end(),
+    fastphylosig::needs_wide_variance<double>);
+  cache.stable = wide_variances || fastphylosig::k_needs_stable_contrasts(tree, crown_index);
+  if (cache.stable) {
+    const int crown = tree.preorder[crown_index];
+    const bool valid = wide_variances ? cache.contrasts.prepare_wide(tree, tree.branch, crown) :
+      cache.contrasts.prepare(tree, tree.branch, crown);
+    if (!valid)
+      Rcpp::stop("the Brownian-tree K contrast variance is not finite and positive.");
+    if (wide_variances) {
+      cache.wide_normalization = fastphylosig::k_wide_contrast_normalization(tree, cache.contrasts, crown_index);
+      if (!(cache.wide_normalization.fraction > 0) || !std::isfinite(cache.wide_normalization.fraction))
+        Rcpp::stop("K tree normalization is not finite and positive.");
+      return cache;
+    }
+    cache.sum_inv = static_cast<double>(1.0L / cache.contrasts.root_variance);
+    cache.normalization = fastphylosig::k_contrast_normalization(tree, cache.contrasts, crown_index);
+    if (!std::isfinite(cache.normalization) || cache.normalization <= 0)
+      Rcpp::stop("K tree normalization is not finite and positive.");
+    return cache;
+  }
   const int n = tree.n_total;
   cache.aggregate.assign(static_cast<std::size_t>(n), 0.0);
   cache.outgoing.assign(static_cast<std::size_t>(n), 0.0);
@@ -296,12 +350,35 @@ inline double tip_value(const double* x, const int n_tip,
            static_cast<std::size_t>(n_tip) * static_cast<std::size_t>(col)];
 }
 
+void compute_stable(const Tree& tree, const Cache& cache, const double* data,
+                    const int* permutations, int nsim, int col0, int chunk,
+                    std::vector<double>& output) {
+  const std::size_t n = tree.n_tip;
+  output.resize(static_cast<std::size_t>(nsim) * chunk);
+  std::vector<fastphylosig::ContrastMean> means;
+  for (int i = 0; i < nsim; ++i) {
+    const int* perm = permutations + i * n;
+    for (int j = 0; j < chunk; ++j) {
+      const double* trait = data + (col0 + j) * n;
+      long double a, num, den;
+      output[static_cast<std::size_t>(i) * chunk + j] =
+        fastphylosig::k_from_contrasts(tree, cache.contrasts,
+          [&](int tip) { return static_cast<long double>(trait[perm[tip]]); },
+          cache.normalization, cache.wide_normalization, means, a, num, den);
+    }
+  }
+}
+
 void compute_one(const Tree& tree, const Cache& cache,
                  const double* x, const int ncol,
                  const std::vector<int>& perm, const int trait_chunk,
                  std::vector<double>& out) {
   const int n = tree.n_tip;
   const int p = ncol;
+  if (cache.stable) {
+    compute_stable(tree, cache, x, perm.data(), 1, 0, p, out);
+    return;
+  }
   out.assign(static_cast<std::size_t>(p),
              std::numeric_limits<double>::quiet_NaN());
   const int chunk_limit = std::max(1, std::min(trait_chunk, p));
@@ -312,8 +389,8 @@ void compute_one(const Tree& tree, const Cache& cache,
   // the absolute mean b + delta for the residual pass: doing so would lose
   // the low-order trait variation when b is around 1e12--1e15.
   std::vector<double> delta;
-  for (int col0 = 0; col0 < p; col0 += chunk_limit) {
-    const int chunk = std::min(chunk_limit, p - col0);
+  for (int col0 = 0, chunk; col0 < p; col0 += chunk) {
+    chunk = std::min(chunk_limit, p - col0);
     const std::size_t cells = static_cast<std::size_t>(tree.n_total) *
       static_cast<std::size_t>(chunk);
     message.assign(cells, 0.0);
@@ -790,6 +867,10 @@ inline void compute_block(const Tree& tree, const Cache& cache,
       x == nullptr || perms == nullptr) {
     Rcpp::stop("Invalid dimensions or pointers for permutation block evaluation.");
   }
+  if (cache.stable) {
+    compute_stable(tree, cache, x, perms, nperm, col0, chunk, out);
+    return;
+  }
   const std::size_t node_count = static_cast<std::size_t>(tree.n_total);
   if (tree.parent.size() < node_count || tree.branch.size() < node_count ||
       tree.child_ptr.size() < node_count + 1 ||
@@ -952,8 +1033,8 @@ inline void compute_one_hybrid(const Tree& tree, const Cache& cache,
              std::numeric_limits<double>::quiet_NaN());
   const int chunk_limit = std::max(1, std::min(trait_chunk, p));
   std::vector<double> message, state, baseline, delta, block_out;
-  for (int col0 = 0; col0 < p; col0 += chunk_limit) {
-    const int chunk = std::min(chunk_limit, p - col0);
+  for (int col0 = 0, chunk; col0 < p; col0 += chunk) {
+    chunk = std::min(chunk_limit, p - col0);
     compute_block(tree, cache, q, x, ncol, col0, chunk, perm.data(), 1, 1,
                   true, message, state, baseline, delta, block_out);
     for (int j = 0; j < chunk; ++j) {
@@ -1057,7 +1138,7 @@ Rcpp::List fast_k_tree_permutation_cpp(
   );
   const bool use_fused_path = strategy.hybrid || strategy.fuse;
   std::vector<double> q;
-  if (strategy.hybrid) q = kfused::build_q(tree, cache);
+  if (strategy.hybrid && !cache.stable) q = kfused::build_q(tree, cache);
 
   const bool supplied = permutations != R_NilValue;
   Rcpp::IntegerMatrix perm_matrix;
@@ -1188,8 +1269,9 @@ Rcpp::List fast_k_tree_permutation_cpp(
         std::vector<int> chunk_perms(
           static_cast<std::size_t>(chunk_limit) * static_cast<std::size_t>(n)
         );
-        for (int first = 0; first < nsim; first += chunk_limit) {
-          const int count = std::min(chunk_limit, nsim - first);
+        // Advance by the actual block width, including the last partial block.
+        for (int first = 0, count; first < nsim; first += count) {
+          count = std::min(chunk_limit, nsim - first);
           kfused::generate_block(chunk_perms.data(), count, n, first,
                                  include_observed);
           if (threads_eff > 1) {
@@ -1282,8 +1364,8 @@ Rcpp::List fast_k_tree_permutation_cpp(
         static_cast<std::size_t>(block) * static_cast<std::size_t>(n), 0
       );
       std::vector<double> message, state, baseline, delta, out;
-      for (int first = 0; first < nsim; first += block) {
-        const int count = std::min(block, nsim - first);
+      for (int first = 0, count; first < nsim; first += count) {
+        count = std::min(block, nsim - first);
         if (supplied) {
           for (int i = 0; i < count; ++i) {
             for (int r = 0; r < n; ++r) {
@@ -1296,8 +1378,8 @@ Rcpp::List fast_k_tree_permutation_cpp(
           kfused::generate_block(perm_buf.data(), count, n, first,
                                  include_observed);
         }
-        for (int col0 = 0; col0 < p; col0 += chunk_limit) {
-          const int chunk = std::min(chunk_limit, p - col0);
+        for (int col0 = 0, chunk; col0 < p; col0 += chunk) {
+          chunk = std::min(chunk_limit, p - col0);
           kfused::compute_block(
             tree, cache, q, x, p, col0, chunk, perm_buf.data(), count, block,
             strategy.hybrid, message, state, baseline, delta, out
@@ -1383,8 +1465,8 @@ Rcpp::List fast_k_tree_permutation_cpp(
     std::vector<int> chunk_perms(
       static_cast<std::size_t>(chunk_limit) * static_cast<std::size_t>(n)
     );
-    for (int first = 0; first < nsim; first += chunk_limit) {
-      const int count = std::min(chunk_limit, nsim - first);
+    for (int first = 0, count; first < nsim; first += count) {
+      count = std::min(chunk_limit, nsim - first);
       for (int local_i = 0; local_i < count; ++local_i) {
         std::vector<int> perm(static_cast<std::size_t>(n));
         if (include_observed && first + local_i == 0) {
@@ -1491,6 +1573,14 @@ Rcpp::List fast_k_tree_permutation_cpp(
     }
   }
 
+  const bool wide_variances = cache.contrasts.uses_wide_variances();
+  const double sum_inv = wide_variances ?
+    static_cast<double>((fastphylosig::ScaledMagnitude::from(1) /
+      cache.contrasts.wide_root_variance).value(-branch_exponent)) :
+    std::scalbn(cache.sum_inv, -branch_exponent);
+  const double normalization = wide_variances ?
+    static_cast<double>(cache.wide_normalization.value(branch_exponent)) :
+    std::scalbn(cache.normalization, branch_exponent);
   Rcpp::List out = Rcpp::List::create(
     Rcpp::Named("K") = observed,
     Rcpp::Named("P") = p_value,
@@ -1502,8 +1592,8 @@ Rcpp::List fast_k_tree_permutation_cpp(
     Rcpp::Named("permutation_mode") = supplied ? "controlled" : "internal_rng",
     Rcpp::Named("include_observed") = (!supplied && include_observed),
     Rcpp::Named("simulation_chunk") = simulation_chunk,
-    Rcpp::Named("sum_inv") = std::scalbn(cache.sum_inv, -branch_exponent),
-    Rcpp::Named("normalization") = std::scalbn(cache.normalization, branch_exponent)
+    Rcpp::Named("sum_inv") = sum_inv,
+    Rcpp::Named("normalization") = normalization
   );
   if (return_sim) out["sim_K"] = sim;
   return out;

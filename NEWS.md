@@ -1,3 +1,45 @@
+# fastphylosig 0.3.7
+
+### Important changes
+
+- **Default $P$ values for Fritz–Purvis $D$.** The default tests now include ties.
+- **Pagel’s $\lambda$ near a singular upper bound.** Cases in which the likelihood diverges at the upper bound could previously return an apparently finite optimum. These cases now report an unbounded likelihood, with the point estimate and $P$ value unavailable.
+- **ACE and $\Delta$.** Results can differ from earlier versions for ER models near the independence limit, ARD models with rare states or uneven branch lengths, and ER analyses with renamed states. Affected outputs can include the likelihood, ancestral-state probabilities, standard errors, $\Delta$, and the subsequent random-number stream.
+- **Blomberg’s $K$ at extreme scales.** Small trait contrasts are preserved when branch lengths or trait magnitudes span extreme scales.
+
+### Statistical and numerical fixes
+
+- **Fritz–Purvis $D$**
+  - The default random-association and Brownian tests include ties and use the Monte Carlo tail probability $(b + 1)/(B + 1)$.
+  - `fast_d()` adds a trailing `p_method` argument. Use `p_method = "exact"` for the exact random-association $P$ value when supplying every distinct allocation at the observed prevalence. The Brownian test still uses Monte Carlo. Use `p_method = "legacy"` for the previous strict-tail convention.
+  - When rounded Brownian values tie at the threshold, rank them using the original branch increments to preserve the observed state prevalence.
+- **Pagel’s $\lambda$**
+  - Use stable Gaussian contrasts and a local search near singular upper bounds to resolve finite likelihood peaks. Improve numerical accuracy with extreme branch lengths and very small trait contrasts.
+  - Distinguish covariance that is independent of $\lambda$, unbounded likelihoods (reported as `unbounded_likelihood`), and estimable finite peaks. Heterogeneity calibration uses estimable crowns.
+- **Heterogeneity tests (`fast_hetero()`)**
+  - Preserve small terminal-branch increments in simulations under a shared $\lambda$. Include ties at floating-point precision in the upper tail of the dispersion test.
+  - Search finite regions at both low and high shared rates in the conditional ER reference for crown $D$. Improve numerical stability when calculating probabilities of rare state counts.
+  - Keep the experimental designation for $D$ and $\Delta$ heterogeneity tests.
+- **ACE, $\Delta$, and common Mk simulation**
+  - Use analytic ER transition probabilities on short branches. Preserve multi-step ARD transitions on very short branches and slow or rare transitions on long branches.
+  - Order ER states internally by their observed partition. Renaming states preserves the corresponding ACE results after alignment by label, the $\Delta$ estimate, and the subsequent random-number stream.
+  - Check eigenvector conditioning for multistate models. Recover finite rate standard errors when the information matrix can be inverted reliably, distinguish numerical recovery from fitting failure, and reject optimizer penalty values as likelihoods.
+  - Avoid overflow in $\Delta$ MCMC acceptance calculations and posterior means under extreme parameter settings.
+- **Blomberg’s $K$ and data fidelity**
+  - Preserve small trait contrasts at extreme branch-length or trait scales. Validate cached traversals before using them for permutations.
+  - Preserve distinct numerical categories that have identical default printed labels in $D$, ACE, $\Delta$, and crown analyses.
+  - Report tree and data matching problems, missingness, grouping errors, and unavailable results for the affected trait or crown.
+
+### Interface and visualization
+
+- `fast_d()` adds the trailing `p_method` argument. `fast_signal()` accepts a prepared tree through `prepared` alone.
+- Improve result-table printing and cache validation. Tree plots retain selected diagnostics and report overall signal tests separately from heterogeneity tests. Use `plot = FALSE` to return tree layout data.
+
+### Performance and memory
+
+- Construct pruning order in linear time for plain phylogenetic trees and reuse the compiled topology.
+- Reduce simulation workspace memory for polytomous $D$. Send only the required permutation rows to each parallel $\Delta$ worker.
+
 # fastphylosig 0.3.6
 
 1. Improve the accuracy and reliability of lambda fitting through broader

@@ -89,13 +89,16 @@ test_that("D polytomy one-ULP strict-tail boundary remains explicit", {
     nrow = 20L, ncol = nsim
   )
   rownames(brownian_states) <- tree$tip.label
+  random_states <- brownian_states
+  # Preserve the V1 polytomy split while giving D distinct null means.
+  random_states[, 2L] <- 0
 
   production <- suppressWarnings(suppressMessages(fast_d(
     tree, trait, test = TRUE, nsim = nsim,
-    random_states = brownian_states,
+    random_states = random_states,
     brownian_states = brownian_states,
     return_sim = TRUE, keep_null = TRUE,
-    verbose = FALSE, progress = FALSE
+    verbose = FALSE, progress = FALSE, p_method = "legacy"
   )))
 
   caper_count <- sum(caper_strict_gt)

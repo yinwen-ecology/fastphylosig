@@ -291,12 +291,19 @@ test_that("lambda optimizer matches dense optimize across tree fixtures", {
     ref <- lapply(seq_len(ncol(Xg)), function(j) {
       .lov_opt_oracle(sub$tree, Xg[, j], upper)
     })
+    covariance <- ape::vcv.phylo(sub$tree)
+    unidentified <- all(covariance[row(covariance) != col(covariance)] == 0)
     for (j in seq_len(ncol(Xg))) {
       r <- ref[[j]]
       .lov_close(got$logLik[[j]], r$logLik, label = paste(nm, "logLik", j))
       .lov_close(got$logLik0[[j]], r$logLik0, label = paste(nm, "logLik0", j))
-      .lov_close(got$LR[[j]], r$LR, label = paste(nm, "LR", j))
-      .lov_close(got$P[[j]], r$P, label = paste(nm, "P", j))
+      if (unidentified) {
+        expect_identical(got$status[[j]], "unidentifiable")
+        expect_true(all(is.na(c(got$lambda[[j]], got$LR[[j]], got$P[[j]]))))
+      } else {
+        .lov_close(got$LR[[j]], r$LR, label = paste(nm, "LR", j))
+        .lov_close(got$P[[j]], r$P, label = paste(nm, "P", j))
+      }
       .lov_close(got$gls_mean[[j]], r$mean, abs_tol = 2e-5,
                  label = paste(nm, "gls_mean", j))
       .lov_close(got$sigma2[[j]], r$sigma2, abs_tol = 2e-5,

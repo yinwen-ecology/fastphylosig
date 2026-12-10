@@ -77,6 +77,30 @@ test_that("random and supplied permutations use the documented rank formula", {
   }
 })
 
+test_that("invalid supplied Delta permutations fail before stochastic work", {
+  f <- .delta_inference_fixture()
+  set.seed(89)
+  seed <- .Random.seed
+  perms <- matrix(rep(1:8, 4L), nrow = 4L, byrow = TRUE)
+  bad <- perms
+  bad[2, 1] <- 2L
+  expect_error(.delta_inference_call(f, permutations = bad), "every index in 1:n once")
+  expect_identical(.Random.seed, seed)
+  bad[2, 1] <- 2^32
+  expect_no_warning(expect_error(.permutation_matrix(bad, 8L, 4L), "1-based indices"))
+
+  x <- cbind(full = f$x, incomplete = f$x)
+  x[1, 2] <- NA
+  expect_error(.delta_inference_call(f, x, permutations = perms),
+    "one column per retained species")
+  expect_identical(.Random.seed, seed)
+
+  x[2:8, 2] <- "A"
+  fit <- .delta_inference_call(f, x, permutations = perms)
+  expect_identical(fit$status, c("ok", "invalid_trait"))
+  expect_equal(fit$successful_simulations[1L], 4L)
+})
+
 test_that("retaining Delta chains does not change statistic or RNG", {
   f <- .delta_inference_fixture()
   f$x <- factor(f$x)
@@ -125,10 +149,11 @@ test_that("Delta exceedance counting includes ties and mixes both tails", {
 })
 test_that("parallel Delta failures also suppress selected-subset inference", {
   f <- .delta_inference_fixture()
-  testthat::local_mocked_bindings(.delta_permutation_worker = function(i, ...) {
-    if (i == 2L) NA_real_ else 0
+  perms <- rbind(1:8, c(8L, 1:7), c(2:8, 1L), c(3:8, 1:2))
+  testthat::local_mocked_bindings(.delta_permutation_chunk = function(perms, ...) {
+    ifelse(perms[, 1L] == 8L, NA_real_, 0)
   }, .package="fastphylosig")
-  fit <- .delta_inference_call(f, ncores=2L)
+  fit <- .delta_inference_call(f, ncores = 2L, permutations = perms)
   expect_equal(fit$n_failed_sim, 1L)
   expect_equal(fit$successful_simulations, 3L)
   expect_identical(fit$status, "partial")

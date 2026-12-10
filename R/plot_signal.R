@@ -2,10 +2,35 @@
 
 # Let explicit base graphics arguments override our plotting defaults. Keep
 # duplicate caller arguments intact so base graphics still diagnoses them.
-.signal_plot_call <- function(fun, defaults, ...) {
+.signal_plot_call <- function(fun, defaults, ..., .x_unit = 1) {
   supplied <- list(...)
+  if (.x_unit != 1 && !is.null(supplied$xlim)) supplied$xlim <- supplied$xlim / .x_unit
   defaults <- defaults[!names(defaults) %in% names(supplied)]
   do.call(fun, c(defaults, supplied))
+}
+
+.plot_length_unit <- function(largest) {
+  if (is.finite(largest) && largest > 0 &&
+      (largest > .Machine$double.xmax / 32 || largest < .Machine$double.xmin * 32)) {
+    largest
+  } else 1
+}
+
+.plot_density_unit <- function(largest) {
+  # The default bandwidth uses a sample variance, which squares the values.
+  if (largest > sqrt(.Machine$double.xmax) / 32 ||
+      (largest > 0 && largest < sqrt(.Machine$double.xmin) * 32)) largest else 1
+}
+
+.plot_signal_density <- function(values, limits, unit) {
+  points <- 256L
+  bandwidth <- if (unit != 1 && diff(range(values)) == 0) 0 else
+    stats::bw.nrd0(values)
+  # A kernel narrower than the display grid can produce a peak whose plotted
+  # area is far larger than one, even when all coordinates are finite.
+  bandwidth <- max(bandwidth, diff(limits) / (points - 1L))
+  stats::density(values, bw = bandwidth, from = limits[[1L]],
+                 to = limits[[2L]], n = points)
 }
 
 plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
@@ -16,6 +41,13 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
                         pch = 19, cex = 0.7, ...) {
   null <- match.arg(null)
   label <- match.arg(label)
+  if (!is.null(p_col) && (!is.character(p_col) || length(p_col) != 1L ||
+      is.na(p_col) || !nzchar(p_col))) {
+    stop("p_col must name a single P-value column.", call. = FALSE)
+  }
+  if (is.data.frame(result) && !nrow(result)) {
+    stop("plot_signal() requires at least one result row.", call. = FALSE)
+  }
   base_dat <- .signal_plot_data(result, p_col = p_col)
 
   if (identical(base_dat$method[[1L]], "lambda")) {
@@ -27,14 +59,14 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
 
   if (identical(base_dat$method[[1L]], "D") &&
       nrow(base_dat) == 1L && null == "auto") {
-    d_overlay <- .signal_d_overlay_data(result, p_col = p_col)
+    d_overlay <- .signal_d_overlay_data(result, p_col = p_col, dat = base_dat)
     return(.plot_d_overlay(
       d_overlay, alpha = alpha, main = main, xlab = xlab, ylab = ylab,
       col = col, ...
     ))
   }
 
-  dat <- .signal_distribution_data(result, p_col = p_col, null = null)
+  dat <- .signal_distribution_data(result, p_col = p_col, null = null, dat = base_dat)
   .plot_signal_ridge(
     dat, alpha = alpha, main = main, xlab = xlab, ylab = ylab,
     label = label, top_n = top_n, ridge_scale = ridge_scale,
@@ -85,20 +117,29 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
   }
 
   xlim <- range(c(dat$estimate, unlist(sim, use.names = FALSE)), finite = TRUE)
-  if (diff(xlim) == 0) {
-    xlim <- xlim + c(-0.5, 0.5)
-  } else {
-    pad <- 0.05 * diff(xlim)
-    xlim <- xlim + c(-pad, pad)
+  unit <- .plot_density_unit(max(abs(xlim)))
+  observed <- dat$estimate
+  if (unit != 1) {
+    # Work in display units before padding or evaluating the density grid.
+    xlim <- xlim / unit
+    observed <- observed / unit
+    sim <- lapply(sim, function(z) z / unit)
+    xlab <- paste0(xlab, " (units of ", signif(unit, 4), ")")
+    dat$plot_signal_unit <- unit
   }
+  span <- diff(xlim)
+  # Supply distinct grid points even when the values differ by only a few ulps.
+  pad <- max(if (span == 0) 0.5 else 0.05 * span,
+             (256 * .Machine$double.eps) * max(abs(xlim)))
+  xlim <- xlim + c(-pad, pad)
 
   if (n_ridge == 1L) {
-    den <- stats::density(sim[[1L]], from = xlim[1], to = xlim[2], n = 256)
+    den <- .plot_signal_density(sim[[1L]], xlim, unit)
     .signal_plot_call(graphics::plot, list(
       x = den$x, y = den$y, type = "n", xlim = xlim,
       ylim = c(0, max(den$y) * 1.15), xlab = xlab, ylab = ylab,
       main = main
-    ), ...)
+    ), ..., .x_unit = unit)
     graphics::polygon(
       c(den$x, rev(den$x)), c(rep(0, length(den$x)), rev(den$y)),
       col = grDevices::adjustcolor(col[[1L]], alpha.f = 0.35),
@@ -106,11 +147,11 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
     )
     if (right_tail) {
       .draw_density_tail(
-        den$x, den$y, threshold = dat$estimate[[1L]], baseline = 0,
+        den$x, den$y, threshold = observed[[1L]], baseline = 0,
         col = grDevices::adjustcolor(obs_col, alpha.f = 0.45)
       )
     }
-    graphics::abline(v = dat$estimate[[1L]], col = obs_col, lwd = 2)
+    graphics::abline(v = observed[[1L]], col = obs_col, lwd = 2)
     legend <- c(
         paste0("distribution = ", dat$null_model[[1L]]),
       if (right_tail) "P tail: simulated >= observed" else NULL,
@@ -139,7 +180,7 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
   graphics::plot.new()
   .signal_plot_call(graphics::plot.window, list(
     xlim = xlim, ylim = c(0.7, n_ridge + ridge_scale + 0.35)
-  ), ...)
+  ), ..., .x_unit = unit)
   graphics::axis(1)
   graphics::axis(2, at = seq_len(n_ridge), labels = dat$trait, las = 1)
   graphics::box()
@@ -149,9 +190,7 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
     z <- sim[[i]]
     graphics::segments(xlim[1], i, xlim[2], i, col = "gray80")
     if (length(unique(z)) > 1L && length(z) > 1L) {
-      den <- stats::density(
-        z, from = xlim[1], to = xlim[2], n = 256
-      )
+      den <- .plot_signal_density(z, xlim, unit)
       height <- den$y / max(den$y) * ridge_scale
       graphics::polygon(
         c(den$x, rev(den$x)),
@@ -161,13 +200,13 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
       )
       if (right_tail) {
         .draw_density_tail(
-          den$x, i + height, threshold = dat$estimate[[i]], baseline = i,
+          den$x, i + height, threshold = observed[[i]], baseline = i,
           col = grDevices::adjustcolor(obs_col, alpha.f = 0.45)
         )
       }
     }
     graphics::segments(
-      dat$estimate[[i]], i, dat$estimate[[i]], i + ridge_scale,
+      observed[[i]], i, observed[[i]], i + ridge_scale,
       col = obs_col, lwd = 1.5
     )
     graphics::text(
@@ -186,7 +225,7 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
   label_idx <- .signal_label_indices(dat, rep(TRUE, n_ridge), sig, label, top_n)
   if (length(label_idx)) {
     graphics::text(
-      dat$estimate[label_idx], label_idx + ridge_scale + 0.05,
+      observed[label_idx], label_idx + ridge_scale + 0.05,
       labels = dat$trait[label_idx], pos = 3, cex = 0.7,
       col = "gray20"
     )
@@ -218,23 +257,36 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
   obs_col <- "#D55E00"
 
   xlim <- range(c(0, 1, dat$estimate, random, brownian), finite = TRUE)
+  unit <- .plot_density_unit(max(abs(xlim)))
+  if (unit != 1) {
+    xlim <- xlim / unit
+    random <- random / unit
+    brownian <- brownian / unit
+    xlab <- paste0(xlab, " (units of ", signif(unit, 4), ")")
+    dat$plot_signal_unit <- unit
+  }
   pad <- if (diff(xlim) == 0) 0.5 else 0.05 * diff(xlim)
   xlim <- xlim + c(-pad, pad)
-  den_random <- stats::density(random, from = xlim[1], to = xlim[2], n = 256)
-  den_brownian <- stats::density(brownian, from = xlim[1], to = xlim[2], n = 256)
+  den_random <- .plot_signal_density(random, xlim, unit)
+  den_brownian <- .plot_signal_density(brownian, xlim, unit)
   ymax <- max(den_random$y, den_brownian$y) * 1.2
   extreme_random <- dat$extreme_random[[1L]]
   extreme_brownian <- dat$extreme_brownian[[1L]]
   n_random <- length(random)
   n_brownian <- length(brownian)
-  p_random_label <- .format_d_plot_p(dat$Pval1[[1L]], extreme_random, n_random)
-  p_brownian_label <- .format_d_plot_p(dat$Pval0[[1L]], extreme_brownian, n_brownian)
+  p_random_label <- .format_d_plot_p(dat$Pval1[[1L]],
+    if (dat$infer_random[[1L]]) extreme_random else NA_integer_, n_random)
+  p_brownian_label <- .format_d_plot_p(dat$Pval0[[1L]],
+    if (dat$infer_brownian[[1L]]) extreme_brownian else NA_integer_, n_brownian)
+  custom_p_label <- if (!is.null(dat$custom_p_column)) {
+    paste0(dat$custom_p_column, " = ", .format_p_value(dat$p_value[[1L]]))
+  } else NULL
 
   .signal_plot_call(graphics::plot, list(
     x = den_brownian$x, y = den_brownian$y, type = "n",
     xlim = xlim, ylim = c(0, ymax), xlab = xlab, ylab = ylab,
     main = main
-  ), ...)
+  ), ..., .x_unit = unit)
   graphics::polygon(
     c(den_brownian$x, rev(den_brownian$x)),
     c(rep(0, length(den_brownian$x)), rev(den_brownian$y)),
@@ -248,24 +300,26 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
     border = col[[2L]]
   )
   graphics::abline(v = 0, col = "gray35", lty = 3, lwd = 1.2)
-  graphics::abline(v = 1, col = "gray35", lty = 3, lwd = 1.2)
-  graphics::text(
-    0, ymax * 0.98, labels = "D = 0\nBrownian expectation",
-    pos = 4, cex = 0.7, col = "gray25"
-  )
-  graphics::text(
-    1, ymax * 0.98, labels = "D = 1\nRandom expectation",
-    pos = 4, cex = 0.7, col = "gray25"
-  )
-  graphics::abline(v = dat$estimate[[1L]], col = obs_col, lwd = 2)
+  graphics::abline(v = 1 / unit, col = "gray35", lty = 3, lwd = 1.2)
+  if (unit == 1) {
+    graphics::text(c(0, 1), ymax * 0.98,
+      labels = c("D = 0\nBrownian expectation", "D = 1\nRandom expectation"),
+      pos = 4, cex = 0.7, col = "gray25")
+  } else {
+    graphics::text(0, ymax * 0.98, labels = "D = 0 (Brownian) / 1 (random)",
+      pos = 4, cex = 0.7, col = "gray25")
+  }
+  graphics::abline(v = dat$estimate[[1L]] / unit, col = obs_col, lwd = 2)
   usr <- graphics::par("usr")
   graphics::text(
     usr[2], ymax * 0.04,
-    labels = paste0(
-      "Observed D = ", signif(dat$estimate[[1L]], 4),
-      "\nP_random = ", p_random_label,
-      "\nP_Brownian = ", p_brownian_label,
-      "\nnsim = ", min(n_random, n_brownian)
+    labels = paste(c(
+      paste0("Observed D = ", signif(dat$estimate[[1L]], 4)),
+      paste0("P_random = ", p_random_label),
+      paste0("P_Brownian = ", p_brownian_label),
+      custom_p_label,
+      paste0("nsim = ", min(n_random, n_brownian))
+    ), collapse = "\n"
     ),
     adj = c(1, 0), cex = 0.82, col = "gray15"
   )
@@ -292,6 +346,7 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
   dat$extreme_brownian <- extreme_brownian
   dat$P_random_display <- p_random_label
   dat$P_Brownian_display <- p_brownian_label
+  dat$P_custom_display <- custom_p_label
   invisible(dat)
 }
 
@@ -322,22 +377,26 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
 
   if (main_was_null) main <- "lambda likelihood-ratio summary"
   xlim <- range(c(0, 1, dat$estimate), finite = TRUE)
+  unit <- .plot_length_unit(xlim[[2L]])
+  xlim <- xlim / unit
+  positions <- dat$estimate / unit
+  if (unit != 1) xlab <- paste0(xlab, " (units of ", signif(unit, 4), ")")
   pad <- if (diff(xlim) == 0) 0.1 else 0.06 * diff(xlim)
   xlim <- xlim + c(-pad, pad)
 
   if (n == 1L) {
-  lr <- if ("LR" %in% names(dat)) dat$LR[[1L]] else NA_real_
+    lr <- if ("LR" %in% names(dat)) dat$LR[[1L]] else NA_real_
     .signal_plot_call(graphics::plot, list(
       x = NA, y = NA, xlim = xlim, ylim = c(0, 1), axes = FALSE,
       xlab = xlab, ylab = ylab, main = main
-    ), ...)
+    ), ..., .x_unit = unit)
     graphics::axis(1)
     graphics::box()
-    graphics::abline(v = c(0, 1), lty = 3, col = "gray70")
-    graphics::segments(dat$estimate[[1L]], 0.25,
-                       dat$estimate[[1L]], 0.75,
+    graphics::abline(v = c(0, 1) / unit, lty = 3, col = "gray70")
+    graphics::segments(positions[[1L]], 0.25,
+                       positions[[1L]], 0.75,
                        col = col[[1L]], lwd = 2)
-    graphics::points(dat$estimate[[1L]], 0.5, pch = pch,
+    graphics::points(positions[[1L]], 0.5, pch = pch,
                      cex = cex, col = col[[1L]])
     graphics::legend(
       "topright", bty = "n",
@@ -356,12 +415,12 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
     .signal_plot_call(graphics::plot, list(
       x = NA, y = NA, xlim = xlim, ylim = c(0.5, n + 0.5), axes = FALSE,
       xlab = xlab, ylab = ylab, main = main
-    ), ...)
+    ), ..., .x_unit = unit)
     graphics::axis(1)
     graphics::axis(2, at = y, labels = dat$trait, las = 1)
     graphics::box()
-    graphics::abline(v = c(0, 1), lty = 3, col = "gray70")
-    graphics::points(dat$estimate, y, pch = pch, cex = cex, col = col)
+    graphics::abline(v = c(0, 1) / unit, lty = 3, col = "gray70")
+    graphics::points(positions, y, pch = pch, cex = cex, col = col)
     graphics::text(
       xlim[2], y,
       labels = paste0(
@@ -375,6 +434,7 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
     )
   }
   dat$plot_type <- "lambda_lr_summary"
+  if (unit != 1) dat$plot_lambda_unit <- unit
   invisible(dat)
 }
 
@@ -418,6 +478,9 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
 
   xlim <- range(c(0, 1, profile$lambda, lambda_hat, ci_lower, ci_upper),
                 finite = TRUE)
+  unit <- .plot_length_unit(xlim[[2L]])
+  xlim <- xlim / unit
+  if (unit != 1) xlab <- paste0(xlab, " (units of ", signif(unit, 4), ")")
   xpad <- if (diff(xlim) == 0) 0.1 else 0.04 * diff(xlim)
   xlim <- xlim + c(-xpad, xpad)
   ylim <- range(c(profile$logL, cutoff, logL_hat), finite = TRUE)
@@ -425,20 +488,20 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
   ylim <- ylim + c(-ypad, ypad)
 
   .signal_plot_call(graphics::plot, list(
-    x = profile$lambda, y = profile$logL, type = "l", lwd = 2,
+    x = profile$lambda / unit, y = profile$logL, type = "l", lwd = 2,
     col = col[[1L]], xlim = xlim, ylim = ylim,
     xlab = xlab, ylab = ylab, main = main
-  ), ...)
-  graphics::abline(v = c(0, 1), lty = 3, col = "gray60")
+  ), ..., .x_unit = unit)
+  graphics::abline(v = c(0, 1) / unit, lty = 3, col = "gray60")
   graphics::abline(h = cutoff, lty = 2, col = "gray45")
   if (nrow(ci_intervals)) {
-    graphics::segments(ci_intervals$lower, cutoff, ci_intervals$upper, cutoff,
+    graphics::segments(ci_intervals$lower / unit, cutoff, ci_intervals$upper / unit, cutoff,
                        col = obs_col, lwd = 3)
-    graphics::abline(v = c(ci_intervals$lower, ci_intervals$upper), lty = 2,
+    graphics::abline(v = c(ci_intervals$lower, ci_intervals$upper) / unit, lty = 2,
                      col = grDevices::adjustcolor(obs_col, alpha.f = 0.75))
   }
-  graphics::abline(v = lambda_hat, col = obs_col, lwd = 2)
-  graphics::points(lambda_hat, logL_hat, pch = pch, cex = cex,
+  graphics::abline(v = lambda_hat / unit, col = obs_col, lwd = 2)
+  graphics::points(lambda_hat / unit, logL_hat, pch = pch, cex = cex,
                    col = obs_col)
   graphics::legend(
     "bottomleft", bty = "n",
@@ -464,6 +527,7 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
   )
 
   dat$plot_type <- "lambda_profile"
+  if (unit != 1) dat$plot_lambda_unit <- unit
   invisible(dat)
 }
 
@@ -526,16 +590,15 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
 
 .signal_distribution_data <- function(result, p_col = NULL,
                                       null = c("auto", "random",
-                                               "brownian")) {
+                                               "brownian"),
+                                      dat = .signal_plot_data(result, p_col = p_col)) {
   null <- match.arg(null)
-  dat <- .signal_plot_data(result, p_col = p_col)
   if (all(dat$method == "D")) {
     # Preserve an explicitly selected column. An explicit null overrides a
     # column belonging to the other null, as documented.
     d_null <- .resolve_d_null(null, p_col)
-    custom_p <- !is.null(p_col) && !p_col %in% c("P_random", "P_Brownian",
-      "p_random", "p_brownian",
-      "Pval1", "Pval0", "Pval1_fast", "Pval0_fast")
+    custom_p <- !is.null(p_col) &&
+      !p_col %in% c(.d_p_columns("random"), .d_p_columns("brownian"))
     if (!(null == "auto" && custom_p && is.data.frame(result))) {
       dat$p_value <- .d_plot_p(result, d_null, p_col)
     }
@@ -604,8 +667,8 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
   dat
 }
 
-.signal_d_overlay_data <- function(result, p_col = NULL) {
-  dat <- .signal_plot_data(result, p_col = p_col)
+.signal_d_overlay_data <- function(result, p_col = NULL,
+                                   dat = .signal_plot_data(result, p_col = p_col)) {
   if (!identical(dat$method[[1L]], "D") || nrow(dat) != 1L) {
     stop("D overlay plots require a single D result.", call. = FALSE)
   }
@@ -645,13 +708,16 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
   brownian_d <- (as.numeric(brownian_sums) - mean_brownian) / denom
   p_random <- .d_plot_p(result, "random", p_col)[[1L]]
   p_brownian <- .d_plot_p(result, "brownian", p_col)[[1L]]
+  method <- result$p_method
+  legacy <- is.null(method) || identical(method[[1L]], "legacy")
+  tested <- is.null(method) || !identical(method[[1L]], "none")
   # Count on the original contrast scale. Scaling can reverse the tails or
   # round distinct contrasts to the same plotted D value.
-  extreme_random <- if (length(observed) == 1L && is.finite(observed)) {
-    sum(is.finite(random_sums) & random_sums < observed)
+  extreme_random <- if (tested && length(observed) == 1L) {
+    .d_tail_count(random_sums, observed, "less", !legacy)
   } else NA_integer_
-  extreme_brownian <- if (length(observed) == 1L && is.finite(observed)) {
-    sum(is.finite(brownian_sums) & brownian_sums > observed)
+  extreme_brownian <- if (tested && length(observed) == 1L) {
+    .d_tail_count(brownian_sums, observed, "greater", !legacy)
   } else NA_integer_
 
   out <- data.frame(
@@ -663,34 +729,57 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
     Pval0 = p_brownian,
     extreme_random = extreme_random,
     extreme_brownian = extreme_brownian,
+    infer_random = is.null(method) && !any(.d_p_columns("random") %in% names(result)),
+    infer_brownian = is.null(method) && !any(.d_p_columns("brownian") %in% names(result)),
     n_sim = length(random_d),
     stringsAsFactors = FALSE
   )
   out$sim_random <- I(list(random_d))
   out$sim_brownian <- I(list(brownian_d))
+  if (is.data.frame(result) && !is.null(p_col) &&
+      !p_col %in% c(.d_p_columns("random"), .d_p_columns("brownian"))) {
+    out$custom_p_column <- p_col
+  }
   out
 }
 
 .resolve_d_null <- function(null, p_col) {
   if (null != "auto") return(null)
-  if (!is.null(p_col) && p_col %in% c("P_Brownian", "p_brownian",
-                                     "Pval0", "Pval0_fast")) {
+  if (!is.null(p_col) && p_col %in% .d_p_columns("brownian")) {
     return("brownian")
   }
   "random"
 }
 
-.d_plot_p <- function(result, null, p_col = NULL) {
-  candidates <- if (null == "brownian") {
+.d_p_columns <- function(null) {
+  if (null == "brownian") {
     c("P_Brownian", "p_brownian", "Pval0_fast", "Pval0")
   } else c("P_random", "p_random", "Pval1_fast", "Pval1")
+}
+
+.d_plot_p <- function(result, null, p_col = NULL) {
+  candidates <- .d_p_columns(null)
   if (!is.null(p_col) && p_col %in% candidates && p_col %in% names(result)) {
-    return(as.numeric(result[[p_col]]))
+    return(.plot_p_vector(result[[p_col]]))
   }
   hit <- candidates[candidates %in% names(result)]
-  if (length(hit)) as.numeric(result[[hit[[1L]]]]) else {
+  if (length(hit)) .plot_p_vector(result[[hit[[1L]]]]) else {
     rep(NA_real_, if (is.data.frame(result)) nrow(result) else 1L)
   }
+}
+
+.plot_p_vector <- function(p) {
+  if (is.factor(p)) p <- as.character(p)
+  if (!is.atomic(p) || !is.null(dim(p)) || is.complex(p)) {
+    stop("P-value columns must contain numeric probabilities or missing values.",
+         call. = FALSE)
+  }
+  value <- suppressWarnings(as.numeric(p))
+  if (any(!is.na(p) & (!is.finite(value) | value < 0 | value > 1))) {
+    stop("P-value columns must contain numeric probabilities between 0 and 1.",
+         call. = FALSE)
+  }
+  value
 }
 
 .format_d_plot_p <- function(p, extreme, nsim) {
@@ -732,11 +821,14 @@ plot_signal <- function(result, p_col = NULL, alpha = 0.05, main = NULL,
     }
     p_name <- if (is.null(p_col)) default_p else p_col
     p_value <- if (identical(method, "D") &&
-                   (is.null(p_col) || p_col %in% c("P_random", "P_Brownian",
-                    "p_random", "p_brownian",
-                    "Pval1", "Pval0", "Pval1_fast", "Pval0_fast"))) {
+                   (is.null(p_col) ||
+                    p_col %in% c(.d_p_columns("random"), .d_p_columns("brownian")))) {
       .d_plot_p(result, .resolve_d_null("auto", p_col), p_col)
-    } else if (p_name %in% names(result)) result[[p_name]] else NA_real_
+    } else if (p_name %in% names(result)) {
+      .plot_p_vector(result[[p_name]])
+    } else if (!is.null(p_col)) {
+      stop("p_col does not name a result column: ", p_col, ".", call. = FALSE)
+    } else NA_real_
     out <- data.frame(
       trait = trait,
       method = method,

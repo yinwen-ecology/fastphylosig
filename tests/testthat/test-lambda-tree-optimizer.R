@@ -142,8 +142,10 @@ test_that("optimizer handles ultrametric boundaries, two tips, and batches", {
   two_fit <- fastphylosig:::fast_lambda_tree_optimize_cpp(
     two_compiled, y, test = TRUE, profile = FALSE
   )
-  expect_true(two_fit$valid[[1]])
-  expect_true(is.finite(two_fit$lambda[[1]]))
+  expect_false(two_fit$valid[[1]])
+  expect_true(is.na(two_fit$lambda[[1]]))
+  expect_true(is.na(two_fit$P[[1]]))
+  expect_identical(two_fit$status[[1]], "unidentifiable")
   expect_true(is.finite(two_fit$logLik[[1]]))
 })
 

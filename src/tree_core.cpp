@@ -45,7 +45,7 @@ bool finite_integer_value(const double value) {
 }
 
 int parse_n_tip(SEXP n_tip) {
-  if (Rf_xlength(n_tip) != 1 ||
+  if (Rf_xlength(n_tip) != 1 || Rf_isFactor(n_tip) ||
       (TYPEOF(n_tip) != INTSXP && TYPEOF(n_tip) != REALSXP)) {
     Rcpp::stop("n_tip must be a single positive integer.");
   }
@@ -60,7 +60,7 @@ int parse_n_tip(SEXP n_tip) {
 }
 
 std::vector<int> parse_edge(SEXP edge, int* n_edge) {
-  if (!Rf_isMatrix(edge) ||
+  if (!Rf_isMatrix(edge) || Rf_isFactor(edge) ||
       (TYPEOF(edge) != INTSXP && TYPEOF(edge) != REALSXP)) {
     Rcpp::stop("edge must be a two-column integer matrix.");
   }
@@ -107,6 +107,7 @@ std::vector<int> parse_edge(SEXP edge, int* n_edge) {
 
 std::vector<double> parse_edge_length(SEXP edge_length, int n_edge) {
   if ((TYPEOF(edge_length) != REALSXP && TYPEOF(edge_length) != INTSXP) ||
+      Rf_isFactor(edge_length) || Rf_getAttrib(edge_length, R_DimSymbol) != R_NilValue ||
       Rf_xlength(edge_length) != static_cast<R_xlen_t>(n_edge)) {
     Rcpp::stop("edge_length must be a numeric vector with one value per edge.");
   }
@@ -129,7 +130,7 @@ ParsedTree parse_and_compile(SEXP edge, SEXP edge_length, SEXP n_tip_sexp) {
 
   int n_edge = 0;
   const std::vector<int> edge_values = parse_edge(edge, &n_edge);
-  const std::vector<double> lengths = parse_edge_length(edge_length, n_edge);
+  std::vector<double> lengths = parse_edge_length(edge_length, n_edge);
 
   int max_node = 0;
   for (std::size_t i = 0; i < edge_values.size(); ++i) {
@@ -172,8 +173,9 @@ ParsedTree parse_and_compile(SEXP edge, SEXP edge_length, SEXP n_tip_sexp) {
   );
 
   for (int i = 0; i < n_edge; ++i) {
-    const int p = edge_values[static_cast<std::size_t>(i)];
-    const int c = edge_values[static_cast<std::size_t>(i + n_edge)];
+    const std::size_t row = static_cast<std::size_t>(i);
+    const int p = edge_values[row];
+    const int c = edge_values[row + n_edge];
     if (p < 1 || p > n_total || c < 1 || c > n_total) {
       Rcpp::stop("edge node numbers are outside the contiguous node range.");
     }
@@ -310,17 +312,17 @@ ParsedTree parse_and_compile(SEXP edge, SEXP edge_length, SEXP n_tip_sexp) {
   out.root = root;
   out.parent.assign(parent.begin() + 1, parent.end());
   out.children.swap(children);
-  out.edge_length = lengths;
+  out.edge_length.swap(lengths);
   out.branch_length_by_node.assign(
     branch_length_by_node.begin() + 1, branch_length_by_node.end()
   );
   out.edge_index_by_node.assign(
     edge_index_by_node.begin() + 1, edge_index_by_node.end()
   );
-  out.preorder = preorder;
-  out.postorder = postorder;
+  out.preorder.swap(preorder);
+  out.postorder.swap(postorder);
   out.root_distance.assign(root_distance.begin() + 1, root_distance.end());
-  out.tip_order = tip_order;
+  out.tip_order.swap(tip_order);
   return out;
 }
 
@@ -387,7 +389,7 @@ Rcpp::List compiled_list(const ParsedTree& tree) {
     bytes_int * static_cast<std::uint64_t>(n_total + 1) +   // child_ptr
     bytes_int * static_cast<std::uint64_t>(n_edge) +        // children
     bytes_int * static_cast<std::uint64_t>(n_total) +       // edge_index
-    bytes_int * static_cast<std::uint64_t>(2 * n_total) +   // traversals
+    bytes_int * (2 * static_cast<std::uint64_t>(n_total)) + // traversals
     bytes_int * static_cast<std::uint64_t>(tree.n_tip) +    // tip maps
     bytes_double * static_cast<std::uint64_t>(n_total) +    // branch lengths
     bytes_double * static_cast<std::uint64_t>(n_total);     // root distances
@@ -427,11 +429,51 @@ Rcpp::List compiled_list(const ParsedTree& tree) {
   return out;
 }
 
+Rcpp::IntegerVector pruning_indices(ParsedTree& tree) {
+  // Pruning proceeds by height above the terminal tips. Cladewise traversal
+  // fixes the order of unrelated groups at the same height and of siblings
+  // within each group. A counting sort keeps even pectinate trees linear.
+  std::vector<int> height(tree.n_total + 1), next(tree.n_node + 1);
+  for (int node : tree.postorder) if (node > tree.n_tip) {
+    for (int child : tree.children[node])
+      height[node] = std::max(height[node], height[child] + 1);
+    next[height[node]] += static_cast<int>(tree.children[node].size());
+  }
+  int counted = 0;
+  for (int level = 1; level <= height[tree.root]; ++level) {
+    const int size = next[level];
+    next[level] = counted;
+    counted += size;
+  }
+
+  Rcpp::IntegerVector order(tree.n_total - 1);
+  std::vector<double> lengths(tree.edge_length.size());
+  for (int node : tree.preorder) if (node > tree.n_tip) {
+    int& slot = next[height[node]];
+    for (int child : tree.children[node]) {
+      const int original = tree.edge_index_by_node[child - 1];
+      order[slot] = original;
+      lengths[slot] = tree.edge_length[original - 1];
+      tree.edge_index_by_node[child - 1] = ++slot;
+    }
+  }
+  tree.edge_length.swap(lengths);
+  return order;
+}
+
 }  // namespace
 
-// [[Rcpp::export]]
+// [[Rcpp::export(rng = false)]]
 Rcpp::List compile_tree_cpp(SEXP edge, SEXP edge_length, SEXP n_tip) {
   return compiled_list(parse_and_compile(edge, edge_length, n_tip));
+}
+
+// [[Rcpp::export(rng = false)]]
+Rcpp::List compile_pruned_tree_cpp(SEXP edge, SEXP edge_length, SEXP n_tip) {
+  ParsedTree tree = parse_and_compile(edge, edge_length, n_tip);
+  Rcpp::IntegerVector indices = pruning_indices(tree);
+  return Rcpp::List::create(Rcpp::_["indices"] = indices,
+                            Rcpp::_["compiled"] = compiled_list(tree));
 }
 
 // [[Rcpp::export(rng = false)]]

@@ -1,9 +1,9 @@
 #ifndef FASTPHYLOSIG_ACE_EXPONENT_CACHE_H
 #define FASTPHYLOSIG_ACE_EXPONENT_CACHE_H
 
+#include "fp_controls.h"
 #include <algorithm>
 #include <array>
-#include <cfenv>
 #include <complex>
 #include <cstdint>
 #include <cstring>
@@ -39,30 +39,10 @@ class AceExponentCache {
   // Data pointers remain valid until the next prepare/configure. At most three
   // slots are pinned by the current stamp, so a miss cannot evict a selection.
   std::array<const std::complex<double>*,3> selected{};
-  std::array<std::uint64_t,2> controls{};
+  fastphylosig::FPControls controls{};
   std::size_t edges=0,used=0;
   std::uint64_t clock=0;
 
-  static bool fp_controls(std::array<std::uint64_t,2>& out) {
-    out[0]=static_cast<std::uint64_t>(std::fegetround());
-#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
-    unsigned short cw;__asm__ __volatile__("fnstcw %0" : "=m"(cw));
-    unsigned int mxcsr=0;
-#if defined(__SSE__)
-    __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
-#endif
-    // Sticky exception flags do not affect values; retain all control bits,
-    // including x87 precision and SSE flush/denormal modes.
-    out[1]=(static_cast<std::uint64_t>(cw)<<32)|(mxcsr&~0x3fu);
-    return true;
-#elif defined(__GNUC__) && defined(__aarch64__)
-    __asm__ __volatile__("mrs %0, fpcr" : "=r"(out[1]));
-    return true;
-#else
-    // An unknown control representation takes the uncached production path.
-    return false;
-#endif
-  }
 public:
   AceExponentCache()=default;
   AceExponentCache(const AceExponentCache&)=delete;
@@ -75,8 +55,8 @@ public:
   template<class Eigenvalues,class Lengths,class Evaluate>
   bool prepare(const Eigenvalues& lambda,const Lengths& lengths,Evaluate evaluate) {
     if(slots.empty())return false;
-    std::array<std::uint64_t,2> current{};
-    if(!fp_controls(current))return false;
+    fastphylosig::FPControls current{};
+    if(!fastphylosig::read_fp_controls(current))return false;
     if(current!=controls||clock==UINT64_MAX) {
       index.clear();used=0;clock=0;controls=current;
       for(auto& slot:slots){slot.stamp=0;slot.values.clear();}

@@ -52,7 +52,7 @@ test_that("multistart uses dimensionless optimization and physical rate units", 
   }
   for (model in c("ER", "ARD")) {
     baseline <- run(1, model)
-    for (scale in c(1e-9, 1, 1e9)) {
+    for (scale in c(1e-100, 1e-9, 1, 1e9, 1e100)) {
       fit <- run(scale, model)
       expect_equal(fit$loglik, baseline$loglik, tolerance = 1e-7)
       expect_equal(fit$rates * scale, baseline$rates, tolerance = 1e-5)
@@ -151,4 +151,34 @@ test_that("unfinished scale candidates receive the extended reference budget", {
   expect_equal(attempts$objective[fit$diagnostics$selected_attempt], fit$objective)
   expect_equal(fit$par, c(.3, .3))
   expect_identical(fit$convergence, 0L)
+})
+
+test_that("ARD branch-scale recovery accepts equivalent convergence", {
+  objective <- function(p) sum((p - c(.25, .5))^2)
+  first <- list(par = c(.25, .5), objective = 0, convergence = 1L,
+                message = "iteration limit")
+  workspace <- list(edge_length = c(1, 1))
+  set.seed(209)
+  seed <- .Random.seed
+  fit <- .fast_ace_recheck_rate_scale(objective, first, first$par, workspace)
+  expect_identical(fit$convergence, 0L)
+  expect_equal(fit$par, first$par, tolerance = 1e-7)
+  expect_true(fit$diagnostics$optimizer_retry$recovered)
+  expect_identical(.Random.seed, seed)
+
+  first$convergence <- 0L
+  expect_identical(.fast_ace_recheck_rate_scale(objective, first, first$par,
+    workspace), first)
+})
+
+test_that("ER branch-scale recovery still requires a likelihood improvement", {
+  objective <- function(p) 15 + (p[[1L]] - .25)^2
+  first <- list(par = .25, objective = objective(.25), convergence = 1L,
+                message = "iteration limit")
+  set.seed(209)
+  seed <- .Random.seed
+  fit <- .fast_ace_recheck_rate_scale(objective, first, first$par,
+    list(edge_length = c(1, 1)))
+  expect_identical(fit, first)
+  expect_identical(.Random.seed, seed)
 })

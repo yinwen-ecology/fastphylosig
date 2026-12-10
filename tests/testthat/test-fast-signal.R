@@ -489,8 +489,8 @@ test_that("plot_signal returns plotted data for supported results", {
   )
   res <- fast_signal(tree, X, method = "K", test = TRUE, nsim = 10,
                      return_sim = TRUE, verbose = FALSE)
-  f <- tempfile(fileext = ".png")
-  grDevices::png(f)
+  f <- tempfile(fileext = ".pdf")
+  grDevices::pdf(f)
   plotted <- plot_signal(res)
   grDevices::dev.off()
 
@@ -522,8 +522,8 @@ test_that("plot_signal draws method-specific D and lambda plots", {
   names(x) <- tree$tip.label
 
   fit <- fast_d(tree, x, nsim = 20, return_sim = TRUE, verbose = FALSE)
-  f <- tempfile(fileext = ".png")
-  grDevices::png(f)
+  f <- tempfile(fileext = ".pdf")
+  grDevices::pdf(f)
   plotted <- plot_signal(fit)
   grDevices::dev.off()
 
@@ -545,10 +545,8 @@ test_that("plot_signal draws method-specific D and lambda plots", {
                tolerance = 1e-12)
   expect_false(isTRUE(all.equal(plotted$sim_random[[1]],
                                 fit$Permutations$random)))
-  expect_equal(plotted$extreme_random,
-               sum(expected_random_d < fit$DEstimate))
-  expect_equal(plotted$extreme_brownian,
-               sum(expected_brownian_d > fit$DEstimate))
+  expect_equal(plotted$extreme_random, fit$P_random * 21 - 1)
+  expect_equal(plotted$extreme_brownian, fit$P_Brownian * 21 - 1)
   expect_false(identical(plotted$P_random_display, "0"))
   expect_false(identical(plotted$P_Brownian_display, "0"))
 
@@ -561,8 +559,8 @@ test_that("plot_signal draws method-specific D and lambda plots", {
                                 fit_lambda$lambda))
   expect_equal(fit_lambda$lambda_profile$logL[[lambda_hit]], fit_lambda$logL,
                tolerance = 1e-10)
-  f_lambda <- tempfile(fileext = ".png")
-  grDevices::png(f_lambda)
+  f_lambda <- tempfile(fileext = ".pdf")
+  grDevices::pdf(f_lambda)
   plotted_lambda <- plot_signal(fit_lambda)
   grDevices::dev.off()
   expect_true(file.exists(f_lambda))

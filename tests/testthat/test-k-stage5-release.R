@@ -64,6 +64,27 @@
   ))
 }
 
+test_that("K honors an explicit decision not to retain null draws", {
+  tree <- ape::read.tree(text = "((a:1,b:1):1,(c:1,d:1):1);")
+  x <- c(a = 0, b = 2, c = -1, d = 4)
+  for (data in list(x, cbind(first = x, second = x + 1))) {
+    set.seed(42)
+    full <- fast_k(tree, data, test = TRUE, nsim = 19L, return_sim = TRUE,
+      progress = FALSE)
+    seed <- .Random.seed
+    set.seed(42)
+    slim <- fast_k(tree, data, test = TRUE, nsim = 19L, return_sim = TRUE,
+      keep_null = FALSE, progress = FALSE)
+    sim <- if (is.null(dim(data))) "sim.K" else "sim.K_fast"
+    fields <- if (is.null(dim(data))) c("K", "P", "MCSE_P") else
+      c("K_fast", "P_fast", "MCSE_P")
+    expect_true(sim %in% names(full))
+    expect_false(sim %in% names(slim))
+    expect_equal(as.list(slim)[fields], as.list(full)[fields])
+    expect_identical(.Random.seed, seed)
+  }
+})
+
 test_that("the release tarball exercises fusion-on and fusion-off through fast_k", {
   nsim <- 37L
   tree <- .stage5_tree()

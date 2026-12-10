@@ -166,6 +166,11 @@
 #'   domain starts at 1e-8 divided by the mean crown branch length; infinity is
 #'   the independent-state endpoint. D testing supports up to 1000 observed tips
 #'   per crown; its count probabilities require more work than linear pruning.
+#'   If an estimable crown exceeds this limit, the trait retains its local D
+#'   estimates and requested local signal tests. Its heterogeneity test is marked
+#'   \code{unsupported_crown_size}. D and Delta batches mark traits with
+#'   non-finite values other than NA as \code{invalid_trait}. D batches use
+#'   the same status for traits with more than two observed states.
 #'   The ER reference is a new
 #'   model-reference heterogeneity extension, not the original D signal test.
 #'   D requires strictly positive, bifurcating crowns. Small or strongly
@@ -198,7 +203,9 @@
 #'   `options(fastphylosig.ace_cache_bytes = 64 * 1024^2)`; zero disables
 #'   cross-fit caching. Active fits and allocator overhead are outside this bound.
 #'   ARD Delta uses the corrected ACE downpass since 0.3.5. Local/overall
-#'   estimates and experimental tests can differ from 0.3.4; ER is unchanged.
+#'   estimates and experimental tests can differ from 0.3.4. Since 0.3.7,
+#'   ER fits use the same internal state order after relabelling, so Delta
+#'   estimates and the subsequent RNG state can differ from earlier versions.
 #'   The historical calibration includes random/missing and unequal crowns,
 #'   2--8 states and asymmetric models. High-state and sparse ARD reference
 #'   inference remains exploratory; state scarcity can prevent a reference P.
@@ -290,6 +297,7 @@
 #'
 #'   For the default plugin tests, the upper-tail probability is
 #'   `(1 + sum(H_sim >= H)) / (nsim + 1)`.
+#'   The lambda test includes ties at floating-point precision in its upper tail.
 #'   Its Monte Carlo error is `sqrt(nsim * q * (1 - q)) / (nsim + 1)`, where
 #'   `q = sum(H_sim >= H) / nsim`; this is separate from Delta's MCMC error.
 #'   It tests excess dispersion relative to the stated reference, not a
@@ -333,6 +341,7 @@
 #'   memory C++ permutation path. The shared ACE tree validator runs in C++;
 #'   its ancestral downpass defers independent row normalizations until needed,
 #'   preserving repeated floating-point normalization and the Delta RNG stream.
+#'   Scans check branch requirements on the crown retained for each trait.
 #'   Scans and Delta tests share retained NA-mask workspaces. Local Delta
 #'   randomizations shuffle only the crown data and skip unused trace diagnostics;
 #'   observed estimates and common-Mk replicates retain their diagnostics.
@@ -349,6 +358,9 @@
 #'   `heterogeneity` separates descriptive `dispersion`, `local_global_deviation`,
 #'   and the reference `test_statistic`/`statistic` with `P_heterogeneity`.
 #'   D contrasts use local minus overall, without taking logarithms of D.
+#'   For D, `q_common` is the fitted rate per branch-length unit and
+#'   `log_q_common` is its natural logarithm. `q_common_status` distinguishes
+#'   the independence limit from a finite rate outside double precision range.
 #'   `plot()` draws the clade estimates for one trait.
 #'   `plot(fit, tree = tree)` colours the selected crowns on the supplied tree.
 #'   `overall` contains complete-tree estimates and optional signal tests when
@@ -404,13 +416,18 @@ fast_hetero <- function(
   rt <- .runtime_begin(paste0(method, " clades"), progress = progress)
   on.exit(.runtime_on_exit(rt), add = TRUE)
   .runtime_stage(rt, "Checking tree and selecting clades...")
-  source_tree <- if (inherits(tree, "fastphylosig_tree")) .as_prepared_tree(tree)$tree else tree
+  prepared <- if (inherits(tree, "fastphylosig_tree")) .validated_context(tree) else NULL
+  source_tree <- if (is.null(prepared)) tree else prepared$tree
   core <- .heterogeneity_compile(source_tree, method)
+  source_ids <- core$source_ids
   explicit <- !is.null(nodes)
   if (explicit) {
-    if (!is.numeric(nodes) || !length(nodes) || any(!is.finite(nodes)) ||
-        any(nodes != floor(nodes)) || any(nodes <= core$n_tip) ||
-        any(nodes > core$n_total) || anyDuplicated(nodes)) {
+    if (!is.null(source_ids) && is.numeric(nodes) && !is.complex(nodes))
+      nodes <- match(nodes, source_ids)
+    if (!is.numeric(nodes) || is.complex(nodes) || !length(nodes) ||
+        any(!is.finite(nodes)) || any(nodes != floor(nodes)) ||
+        any(nodes <= core$n_tip) || any(nodes > core$n_total) ||
+        anyDuplicated(nodes)) {
       stop("nodes must contain unique internal node numbers in the supplied tree.",
            call. = FALSE)
     }
@@ -418,7 +435,7 @@ fast_hetero <- function(
   }
   plan <- heterogeneity_plan_cpp(core, source_tree$tip.label, nodes,
                                 min_tips, max_tips, max_total_tips)
-  nodes <- plan$nodes
+  nodes <- if (is.null(source_ids)) plan$nodes else source_ids[plan$nodes]
   total <- if (plan$total <= .Machine$integer.max) as.integer(plan$total) else plan$total
   overlap <- plan$overlap
   if (test && overlap) {
@@ -430,6 +447,7 @@ fast_hetero <- function(
   }
   table <- .as_named_trait_table(data, source_tree, verbose = FALSE,
                                  input_name = "data", vector_name = "x")
+  .validate_trait_columns(table)
   X <- if (method %in% c("D", "Delta"))
     .heterogeneity_categorical_matrix(table, source_tree$tip.label, method) else
     .as_trait_matrix(table, source_tree, verbose = FALSE)
@@ -453,11 +471,23 @@ fast_hetero <- function(
   fitted <- heterogeneity_scan_cpp(plan, aligned, method, min_tips,
     test || method == "D" || (method %in% c("K", "Delta") && clade_test),
     if (method == "Delta") delta_control else NULL, clade_test)
+  invalid_traits <- attr(X, "invalid_traits", exact = TRUE)
+  invalid_columns <- which(!is.na(invalid_traits))
+  invalid_rows <- integer()
+  if (length(invalid_columns)) {
+    invalid_observed <- .trait_present_matrix(table[shared, invalid_columns, drop = FALSE])
+    invalid_rows <- as.vector(outer(invalid_columns, (seq_along(nodes) - 1L) * ncol(X), `+`))
+    fitted$n_obs[invalid_rows] <- unlist(lapply(plan$tips, function(tips) {
+      as.integer(colSums(invalid_observed[tips, , drop = FALSE]))
+    }), use.names = FALSE)
+    fitted$status[invalid_rows] <- "invalid_trait"
+    fitted$message[invalid_rows] <- rep(invalid_traits[invalid_columns], times = length(nodes))
+  }
   # Retain the shared actionable vocabulary for uncommon blocked crowns.
   for (i in which(fitted$blocked)) {
     checked <- .inspect_tree_core(plan$trees[[i]], signal = method)
     rows <- (i - 1L) * ncol(X) + seq_len(ncol(X))
-    eligible <- rows[fitted$status[rows] != "insufficient_data"]
+    eligible <- rows[fitted$status[rows] == "invalid_subtree" & is.na(fitted$message[rows])]
     fitted$message[eligible] <- .format_actionable_condition(checked, method)
   }
   clade_cores <- fitted$cores
@@ -477,14 +507,11 @@ fast_hetero <- function(
     if (method == "D") d_nsim else clade_nsim
   clades$signal_nsim_successful <- 0L
   if (method %in% c("D", "Delta")) {
-    counts <- lapply(seq_len(nrow(clades)), function(r) {
-      i <- (r - 1L) %/% ncol(X) + 1L; j <- (r - 1L) %% ncol(X) + 1L
-      y <- aligned[plan$tips[[i]], j]; y <- y[!is.na(y)]
-      labels <- attr(X, "state_labels")[[j]]
-      stats::setNames(tabulate(as.integer(y) + if (method == "D") 1L else 0L,
-        nbins = length(labels)), labels)
-    })
+    counts <- fitted$state_counts
+    if (length(invalid_rows))
+      counts[invalid_rows] <- list(stats::setNames(integer(), character()))
     clades$n_states <- vapply(counts, function(z) sum(z > 0L), integer(1))
+    clades$n_states[invalid_rows] <- NA_integer_
     clades$state_counts <- I(counts)
     clades$state_frequencies <- I(lapply(counts, function(z) if (sum(z)) z / sum(z) else z * NA_real_))
   }
@@ -538,6 +565,9 @@ fast_hetero <- function(
         clades$D_contrast[ids] <- calibration$contrast
         clades$D_mean_random[ids] <- calibration$D_mean_random
         clades$D_mean_Brownian[ids] <- calibration$D_mean_Brownian
+        reversed <- which(calibration$status == "ok" &
+          calibration$D_mean_Brownian > calibration$D_mean_random)
+        clades$message[ids[reversed]] <- .d_reversed_scale_note
         if (clade_test) {
           clades$P_random[ids] <- calibration$P_random
           clades$P_Brownian[ids] <- calibration$P_Brownian
@@ -551,9 +581,9 @@ fast_hetero <- function(
     selected <- which(valid)
     estimates <- clades$estimate[row_ids[selected]]
     values <- if (method %in% c("K", "Delta")) log(estimates) else estimates
-    H <- if (length(values) >= 2L) stats::sd(values) else NA_real_
-    if (method == "D" && !is.null(calibration)) H <- calibration$dispersion
-    summary_row <- data.frame(trait = colnames(X)[[j]], method = method,
+    H <- if (method == "D" && !is.null(calibration)) calibration$dispersion else
+      .heterogeneity_sd(values)
+    summary_row <- list(trait = colnames(X)[[j]], method = method,
       n_clades = length(selected), n_clades_excluded = sum(!valid),
       dispersion = H, scale = switch(method, K = "SD(log(K))", lambda = "SD(lambda)", D = "SD(D)", Delta = "SD(log(Delta))"),
       BM_mean = NA_real_, BM_upper = NA_real_, P_BM = NA_real_,
@@ -564,10 +594,14 @@ fast_hetero <- function(
       d_nsim = if (method == "D") d_nsim else NA_integer_,
       nsim_requested = if (test) nsim else 0L,
       nsim_successful = 0L, exceedance_count = NA_integer_,
-      status = if (length(selected) >= 2L) "descriptive" else "insufficient_clades",
-      stringsAsFactors = FALSE)
+      status = if (length(selected) >= 2L) "descriptive" else "insufficient_clades")
+    if (method == "D") {
+      summary_row$log_q_common <- NA_real_
+      summary_row$q_common_status <- "not_fitted"
+      summary_row$message <- NA_character_
+    }
     if (test && is.finite(H) && method != "Delta") {
-      local_cores <- lapply(selected, function(i) clade_cores[[i]][[j]])
+      if (method != "D") local_cores <- lapply(selected, function(i) clade_cores[[i]][[j]])
       if (method == "K") {
         calibration <- heterogeneity_calibrate_cpp(local_cores, H, nsim,
                                                 simulation_chunk, keep_null)
@@ -591,9 +625,20 @@ fast_hetero <- function(
           summary_row[[field]] <- calibration[[field]]
         parameter <- if (method == "lambda") "lambda_common" else "q_common"
         summary_row[[parameter]] <- calibration[[parameter]]
+        if (method == "D") {
+          summary_row$log_q_common <- calibration$log_q_common
+          summary_row$q_common_status <- calibration$q_common_status
+        }
       }
-      summary_row$status <- if (calibration$nsim_successful == nsim) "ok" else "simulation_failure"
-      if (keep_null) null_values[[j]] <- calibration$null
+      if (method == "D" && calibration$unsupported_crown_size > 0L) {
+        summary_row$status <- "unsupported_crown_size"
+        summary_row$message <- sprintf(paste("D count-conditioned testing supports at most %d",
+          "observed tips per crown. The largest estimable crown has %d."),
+          calibration$reference_tip_limit, calibration$unsupported_crown_size)
+      } else {
+        summary_row$status <- if (calibration$nsim_successful == nsim) "ok" else "simulation_failure"
+      }
+      if (keep_null) null_values[j] <- list(calibration$null)
     }
     summary_rows[[j]] <- summary_row
   }
@@ -610,14 +655,25 @@ fast_hetero <- function(
   if (overall) {
     .runtime_stage(rt, paste0("Calculating complete-tree ", method,
       if (overall_test) " and its signal test..." else "..."))
-    overall_result <- .heterogeneity_overall(source_tree, aligned, method,
+    overall_tree <- if (is.null(prepared)) source_tree else prepared
+    overall_result <- .heterogeneity_overall(overall_tree, aligned, method,
       overall_test, if (method == "D") d_nsim else overall_nsim, simulation_chunk, delta_control)
+    if (length(invalid_columns)) {
+      overall_result$n_species[invalid_columns] <- as.integer(colSums(invalid_observed))
+      overall_result$status[invalid_columns] <- "invalid_trait"
+      overall_result$message[invalid_columns] <- invalid_traits[invalid_columns]
+    }
   }
-  summary <- do.call(rbind, summary_rows)
+  first_row <- summary_rows[[1L]]
+  columns <- lapply(names(first_row), function(field) {
+    vapply(summary_rows, `[[`, first_row[[field]], field, USE.NAMES = FALSE)
+  })
+  names(columns) <- names(first_row)
+  summary <- as.data.frame(columns, stringsAsFactors = FALSE)
   if (method == "Delta" && (test || clade_test)) {
     extra <- .heterogeneity_delta_tests(source_tree, core, fitted$delta_contexts, aligned,
       nodes, clades, overall_result, delta_control, min_tips,
-      test, nsim, keep_null, clade_test, clade_nsim)
+      test, nsim, keep_null, clade_test, clade_nsim, invalid_columns)
     clades <- extra$clades
     if (test) {
       for (nm in names(extra$summary)) summary[[nm]] <- extra$summary[[nm]]
@@ -628,6 +684,11 @@ fast_hetero <- function(
       clades$status == "ok", clade_nsim, simulation_chunk)
     clades$P_signal <- signal$P
     clades$signal_nsim_successful <- signal$nsim_successful
+  }
+  if (length(invalid_columns)) {
+    summary$status[invalid_columns] <- "invalid_trait"
+    if (is.null(summary$message)) summary$message <- rep(NA_character_, nrow(summary))
+    summary$message[invalid_columns] <- invalid_traits[invalid_columns]
   }
   effects <- .heterogeneity_effects(clades, summary, overall_result)
   clades <- effects$clades; summary <- effects$summary
@@ -642,6 +703,11 @@ fast_hetero <- function(
               call = match.call())
   class(out) <- "fastphylosig_heterogeneity"
   .runtime_attach(out, .runtime_close(rt, success = TRUE))
+}
+
+.heterogeneity_keep_tip <- function(tree, tips) {
+  # Return pruning errors to the native mask loop without unwinding the scan.
+  tryCatch(ape::keep.tip(tree, tips), error = conditionMessage)
 }
 
 .heterogeneity_overall <- function(tree, X, method, test, nsim, chunk, delta_control = list()) {
@@ -721,15 +787,33 @@ fast_hetero <- function(
     valid <- clades$status == "ok" & is.finite(clades$estimate) & is.finite(global)
     clades$overall_estimate <- global
     clades$difference_overall[valid] <- clades$estimate[valid] - global[valid]
-    positive <- valid & clades$estimate > 0 & global > 0
-    if (clades$method[[1L]] %in% c("K", "Delta"))
+    log_scale <- clades$method[[1L]] %in% c("K", "Delta")
+    if (log_scale) {
+      positive <- valid & clades$estimate > 0 & global > 0
       clades$log_ratio_overall[positive] <- log(clades$estimate[positive]) - log(global[positive])
-    for (j in seq_len(nrow(summary))) {
-      rows <- clades$trait == summary$trait[j]
-      effect <- if (summary$method[j] %in% c("K", "Delta"))
-        clades$log_ratio_overall[rows] else clades$difference_overall[rows]
+    }
+    effects <- if (log_scale) clades$log_ratio_overall else clades$difference_overall
+    n_traits <- nrow(summary)
+    # Each crown contributes one consecutive block in summary trait order.
+    for (j in seq_len(n_traits)) {
+      rows <- seq.int(j, length(effects), by = n_traits)
+      effect <- effects[rows]
+      unit <- 1
+      if (!log_scale) {
+        overflow <- which(is.infinite(effect))
+        if (length(overflow)) {
+          # An individual difference can overflow while the RMS is finite.
+          local <- clades$estimate[rows[overflow]]
+          total <- global[rows[overflow]]
+          unit <- max(abs(local), abs(total))
+          effect <- effect / unit
+          effect[overflow] <- local / unit - total / unit
+        }
+      }
       effect <- effect[is.finite(effect)]
-      if (length(effect)) summary$local_global_deviation[j] <- sqrt(mean(effect^2))
+      if (length(effect)) {
+        summary$local_global_deviation[j] <- .heterogeneity_rms(effect) * unit
+      }
     }
   }
   if (!"test_statistic" %in% names(summary)) {
@@ -737,6 +821,26 @@ fast_hetero <- function(
     summary$statistic <- summary$dispersion
   }
   list(clades = clades, summary = summary)
+}
+
+.heterogeneity_sd <- function(x) {
+  if (length(x) < 2L) return(NA_real_)
+  deviation <- stats::sd(x)
+  if (is.finite(deviation) && (deviation >= sqrt(.Machine$double.xmin) ||
+      (deviation == 0 && all(x == x[[1L]])))) return(deviation)
+  # Scale before squaring, then center so the mean retains near ties.
+  exponent <- min(1023, floor(log2(max(abs(x)))))
+  scale <- 2^exponent
+  scaled <- x / scale
+  stats::sd(scaled - scaled[[1L]]) * scale
+}
+
+.heterogeneity_rms <- function(x) {
+  squared <- mean(x^2)
+  if (is.finite(squared) && squared >= .Machine$double.xmin) return(sqrt(squared))
+  scale <- max(abs(x))
+  if (scale == 0) return(0)
+  sqrt(mean((x / scale)^2)) * scale
 }
 
 .heterogeneity_integer <- function(x, name, minimum) {
@@ -752,22 +856,39 @@ fast_hetero <- function(
   # Invalid inputs fall back to the established, detailed R diagnostics.
   labels <- if (is.list(tree)) tree$tip.label else NULL
   nnode <- if (is.list(tree)) tree$Nnode else NULL
+  branch <- if (is.list(tree)) tree$edge.length else NULL
   metadata_ok <- inherits(tree, "phylo") && is.character(labels) &&
     length(labels) >= 2L && !anyNA(labels) && all(nzchar(trimws(labels))) &&
-    !anyDuplicated(labels) && is.numeric(nnode) && length(nnode) == 1L &&
-    is.finite(nnode) && nnode >= 1 && nnode == floor(nnode)
+    !anyDuplicated(labels) && is.numeric(nnode) && !is.complex(nnode) &&
+    length(nnode) == 1L && is.finite(nnode) && nnode >= 1 && nnode == floor(nnode) &&
+    is.numeric(tree$edge) && !is.complex(tree$edge) &&
+    is.numeric(branch) && !is.complex(branch) && is.null(dim(branch))
   core <- if (metadata_ok) tryCatch(
-    compile_tree_cpp(tree$edge, tree$edge.length, length(labels)),
+    compile_tree_cpp(tree$edge, branch, length(labels)),
     error = function(e) NULL) else NULL
   if (!is.null(core) && identical(as.double(nnode), as.double(core$n_node))) return(core)
   checked <- .inspect_tree_core(tree, signal = method)
   checked$issues <- checked$issues[checked$issues$signal == "all", , drop = FALSE]
+  if (metadata_ok && isTRUE(checked$tree_summary$valid) && !nrow(checked$issues)) {
+    n_tip <- length(labels)
+    edge <- tree$edge
+    if (max(edge) > n_tip + nnode) {
+      # Compact the working indices in source ID order. Keep edge rows and
+      # branch lengths paired, so traversal order and simulated draws agree.
+      internal <- edge > n_tip
+      ids <- sort(unique(as.integer(edge[internal])), method = "radix")
+      edge[internal] <- n_tip + match(edge[internal], ids)
+      core <- compile_tree_cpp(edge, tree$edge.length, n_tip)
+      core$source_ids <- c(seq_len(n_tip), ids)
+      return(core)
+    }
+  }
   stop(.format_actionable_condition(checked, signal = NULL,
     prefix = "fast_hetero() cannot compile this tree"), call. = FALSE)
 }
 
 #' @export
-print.fastphylosig_heterogeneity <- function(x, ...) {
+print.fastphylosig_heterogeneity <- function(x, ..., row.names = FALSE) {
   cat("Clade-scale phylogenetic signal\n")
   cat(sprintf("%d clades; %.1f%% of tree tips covered; %s\n",
               length(x$selection$nodes), 100 * x$selection$coverage,
@@ -775,12 +896,13 @@ print.fastphylosig_heterogeneity <- function(x, ...) {
   if (!is.null(x$overall)) {
     cat("Overall signal:\n")
     columns <- c("trait", "method", "n_species", "estimate", "P", "P_Brownian", "status")
-    print(x$overall[, columns], row.names = FALSE, ...)
+    print(x$overall[, columns], row.names = row.names, ...)
   }
   cat("Clade variation (reference-test P is separate from signal P):\n")
   columns <- c("trait", "method", "n_clades", "dispersion", "scale",
     "local_global_deviation", "P_heterogeneity", "status")
-  print(x$heterogeneity[, intersect(columns, names(x$heterogeneity))], row.names = FALSE, ...)
+  print(x$heterogeneity[, intersect(columns, names(x$heterogeneity))],
+        row.names = row.names, ...)
   method <- unique(x$heterogeneity$method)
   note <- switch(method[[1L]],
     K = "Reference: dispersion under BM; this does not test all possible equal-signal processes.",
@@ -798,6 +920,7 @@ print.fastphylosig_heterogeneity <- function(x, ...) {
 #' @param trait Trait column name. Required for multiple traits.
 #' @param ... Further arguments passed to `graphics::plot()` (clade view) or
 #'   `ape::plot.phylo()` (tree view). For example `type = "fan"` selects a fan.
+#'   In the tree view, `plot = FALSE` prepares the layout without adding annotations.
 #' @param tree The original phylo tree, or prepared context, used in the scan.
 #'   Required for the tree view. Selected nodes and their descendant labels are
 #'   checked against the result. Supply the original tree, with its branch lengths.
@@ -814,8 +937,10 @@ print.fastphylosig_heterogeneity <- function(x, ...) {
 #'   calculated), and clade dispersion/heterogeneity test results. Tests not performed or
 #'   unavailable are explicitly identified. No tests are run while plotting.
 #' @return Invisibly, the clade table for the clade view, or a list with the
-#'   plotting tree, source-to-plot node mapping, clade table, owner indices and
-#'   colours for the tree view. BM bars are reference envelopes, not confidence
+#'   mapped tree, source-to-plot node mapping, clade table, owner indices and
+#'   colours for the tree view. If drawing requires scaled branch coordinates,
+#'   `plot_branch_unit` gives their unit and the returned tree retains the
+#'   original lengths. BM bars are reference envelopes, not confidence
 #'   intervals. Tree colours represent crown-clade estimates, not branch-specific
 #'   estimates. More deeply nested selected crowns take precedence, including
 #'   unavailable estimates. Crown stems retain the enclosing crown colour.
@@ -940,6 +1065,13 @@ plot.fastphylosig_heterogeneity <- function(x, trait = NULL, ..., tree = NULL,
 .heterogeneity_plot_tree <- function(x, d, tree, color_scale, palette, na_col,
     show_legend, node_labels, summary_text, dots) {
   if (is.null(tree)) stop("Supply the original tree for view = 'tree'.", call. = FALSE)
+  # ape's layout may initialize a seed while reordering the plot tree.
+  if (!exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+    on.exit({
+      if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE))
+        rm(".Random.seed", envir = .GlobalEnv)
+    }, add = TRUE)
+  }
   for (nm in c("show_legend", "node_labels")) {
     value <- get(nm)
     if (!is.logical(value) || length(value) != 1L || is.na(value))
@@ -963,7 +1095,9 @@ plot.fastphylosig_heterogeneity <- function(x, trait = NULL, ..., tree = NULL,
   d <- d[rows, , drop = FALSE]
   sizes <- lengths(x$selection$tips)
   tip_ids <- match(unlist(x$selection$tips, use.names = FALSE), source$tip.label)
-  mapping <- heterogeneity_tree_map_cpp(core, nodes, tip_ids,
+  native_nodes <- if (is.null(core$source_ids)) nodes else match(nodes, core$source_ids)
+  if (anyNA(native_nodes)) stop("tree does not match the result's selected crowns", call. = FALSE)
+  mapping <- heterogeneity_tree_map_cpp(core, native_nodes, tip_ids,
     as.integer(c(0, cumsum(sizes))))
   plot_tree <- list(edge = mapping$edge, edge.length = mapping$edge_length,
     tip.label = source$tip.label, Nnode = core$n_node)
@@ -1002,31 +1136,52 @@ plot.fastphylosig_heterogeneity <- function(x, trait = NULL, ..., tree = NULL,
   colors <- c(na_col, clade_colors)
   edge_colors <- colors[mapping$edge_owner + 1L]
   node_colors <- colors[mapping$node_owner + 1L]
+  draw <- is.null(dots[["plot"]]) || dots[["plot"]]
   args <- utils::modifyList(list(x = plot_tree, edge.color = edge_colors,
     tip.color = node_colors[seq_len(core$n_tip)], edge.width = 2,
     show.tip.label = core$n_tip <= 64L,
-    main = paste0("Clade ", d$method[[1L]], " on the phylogeny")), dots)
+    main = if (draw) paste0("Clade ", d$method[[1L]], " on the phylogeny")), dots)
   # Reserve a side panel, without changing caller-supplied plot limits.
-  annotations <- show_legend || length(summary_text) > 0L
+  annotations <- draw && (show_legend || length(summary_text) > 0L)
   # Wrap labels to physical device width before choosing plot limits. A long
   # MCMC note otherwise pushes a right-anchored legend back onto the tree.
   panel_fraction <- 0.45
   plot_width <- graphics::par("pin")[[1L]]
   text_budget <- max(0.5, panel_fraction * plot_width - 0.35)
-  summary_display <- unlist(lapply(summary_text, function(label) {
+  summary_display <- if (draw) unlist(lapply(summary_text, function(label) {
     width <- graphics::strwidth(label, units = "inches", cex = 0.7)
     if (width <= text_budget) return(label)
     base::strwrap(label, width = max(12L,
       floor(nchar(label, type = "width") * text_budget / width)))
   }), use.names = FALSE)
   labels <- c(summary_display,
-    if (show_legend) c("Unselected / unavailable", paste0("Clade ", d$method[[1L]])))
+    if (draw && show_legend) c("Unselected / unavailable", paste0("Clade ", d$method[[1L]])))
   if (length(labels)) panel_fraction <- min(0.7, max(panel_fraction,
     (max(graphics::strwidth(labels, units = "inches", cex = 0.7)) + 0.35) / plot_width))
   height <- max(core$root_distance)
-  if (identical(args$use.edge.length, FALSE))
+  root_edge <- if (isTRUE(args$root.edge) && !is.null(source$root.edge)) source$root.edge else 0
+  branch_unit <- 1
+  if (identical(args$use.edge.length, FALSE)) {
     height <- max(ape::node.depth(plot_tree, method = 2)) - 1
-  if (isTRUE(args$root.edge) && !is.null(source$root.edge)) height <- height + source$root.edge
+    root_edge <- 0
+  } else {
+    branch_unit <- .plot_length_unit(max(height, root_edge))
+  }
+  if (branch_unit != 1) {
+    # Preserve branch geometry while leaving room for axes, labels and legends.
+    args$x$edge.length <- args$x$edge.length / branch_unit
+    if (!is.null(args$x$root.edge)) args$x$root.edge <- args$x$root.edge / branch_unit
+    args$type <- match.arg(args$type, c("phylogram", "cladogram", "fan", "unrooted", "radial", "tidy"))
+    args$direction <- match.arg(args$direction, c("rightwards", "leftwards", "upwards", "downwards"))
+    both_axes <- args$type %in% c("fan", "unrooted")
+    horizontal <- args$direction %in% c("rightwards", "leftwards")
+    if (args$type != "radial") {
+      if ((both_axes || horizontal) && !is.null(args$x.lim)) args$x.lim <- args$x.lim / branch_unit
+      if ((both_axes || !horizontal) && !is.null(args$y.lim)) args$y.lim <- args$y.lim / branch_unit
+      if (!is.null(args$label.offset)) args$label.offset <- args$label.offset / branch_unit
+    }
+  }
+  height <- height / branch_unit + root_edge / branch_unit
   if (annotations && height > 0 && is.null(args$x.lim) &&
       (is.null(args$type) || args$type == "phylogram") &&
       (is.null(args$direction) || args$direction == "rightwards")) {
@@ -1038,20 +1193,26 @@ plot.fastphylosig_heterogeneity <- function(x, trait = NULL, ..., tree = NULL,
     if (is.null(args$y.lim)) args$y.lim <- c(-height * 1.08, height * 1.08)
   }
   do.call(ape::plot.phylo, args)
-  plot_nodes <- mapping$source_to_plot[nodes]
-  ape::nodelabels(node = plot_nodes, pch = 21, bg = clade_colors,
-    col = "grey20", cex = 0.7)
-  if (node_labels) ape::nodelabels(text = nodes, node = plot_nodes,
-    frame = "none", adj = c(1.2, -0.4), cex = 0.65)
-  if (show_legend) graphics::legend("topright",
-    legend = c(format(signif(legend_values, 3), trim = TRUE), "Unselected / unavailable"),
-    col = c(legend_colors, na_col), lwd = 3, bty = "n", cex = 0.7,
-    title = paste0("Clade ", d$method[[1L]], if (scale == "log") " (log scale)" else ""))
-  if (length(summary_display)) graphics::legend("bottomright", legend = summary_display,
-    bty = "n", cex = 0.7, text.col = "grey20")
-  invisible(list(tree = plot_tree, clades = d, edge_colors = edge_colors,
+  if (draw) {
+    plot_nodes <- mapping$source_to_plot[native_nodes]
+    ape::nodelabels(node = plot_nodes, pch = 21, bg = clade_colors,
+      col = "grey20", cex = 0.7)
+    if (node_labels) ape::nodelabels(text = nodes, node = plot_nodes,
+      frame = "none", adj = c(1.2, -0.4), cex = 0.65)
+    if (show_legend) graphics::legend("topright",
+      legend = c(format(signif(legend_values, 3), trim = TRUE), "Unselected / unavailable"),
+      col = c(legend_colors, na_col), lwd = 3, bty = "n", cex = 0.7,
+      title = paste0("Clade ", d$method[[1L]], if (scale == "log") " (log scale)" else ""))
+    if (length(summary_display)) graphics::legend("bottomright", legend = summary_display,
+      bty = "n", cex = 0.7, text.col = "grey20")
+  }
+  result <- list(tree = plot_tree, clades = d, edge_colors = edge_colors,
     node_colors = node_colors, edge_owner = mapping$edge_owner,
-    node_owner = mapping$node_owner, source_to_plot = mapping$source_to_plot,
+    node_owner = mapping$node_owner,
+    source_to_plot = if (is.null(core$source_ids)) mapping$source_to_plot else
+      stats::setNames(mapping$source_to_plot, core$source_ids),
     color_scale = scale, legend_values = legend_values, legend_colors = legend_colors,
-    summary_text = summary_text))
+    summary_text = summary_text)
+  if (branch_unit != 1) result$plot_branch_unit <- branch_unit
+  invisible(result)
 }

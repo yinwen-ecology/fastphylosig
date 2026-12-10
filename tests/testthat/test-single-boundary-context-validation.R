@@ -16,26 +16,34 @@
   )
 }
 
-test_that("one prepared public call performs one complete fingerprint", {
+test_that("one prepared public call encodes the shared tree fields once", {
   fixture <- .single_boundary_fixture()
   ctx <- prepare_tree(fixture$tree)
   original <- fastphylosig:::.tree_fingerprint
+  encode <- fastphylosig:::.v2_encode_tree_fields
   calls <- new.env(parent = emptyenv())
   calls$n <- 0L
+  calls$encodes <- 0L
   testthat::local_mocked_bindings(
     .tree_fingerprint = function(tree, ...) {
       calls$n <- calls$n + 1L
       original(tree, ...)
+    },
+    .v2_encode_tree_fields = function(fields) {
+      calls$encodes <- calls$encodes + 1L
+      encode(fields)
     },
     .package = "fastphylosig"
   )
 
   invisible(.run_prepared_k(ctx, fixture$trait))
   expect_identical(calls$n, 1L)
+  expect_identical(calls$encodes, 1L)
   expect_null(attr(ctx, "fastphylosig_validation_capability", exact = TRUE))
 
   invisible(.run_prepared_k(ctx, fixture$trait))
   expect_identical(calls$n, 2L)
+  expect_identical(calls$encodes, 2L)
   expect_null(attr(ctx, "fastphylosig_validation_capability", exact = TRUE))
 })
 
@@ -118,4 +126,20 @@ test_that("non-computational node labels remain outside the fingerprint contract
   after <- .run_prepared_k(ctx, fixture$trait)
 
   expect_identical(unname(as.numeric(after)), unname(as.numeric(before)))
+})
+
+test_that("a changed ape order marker is rejected before pruning a prepared tree", {
+  set.seed(552)
+  tree <- ape::rtree(16L)
+  trait <- stats::setNames(stats::rnorm(12L), sample(tree$tip.label, 12L))
+  expected <- as.numeric(fast_k(tree, trait, progress = FALSE))
+  ctx <- prepare_tree(tree)
+  attr(ctx$tree, "order") <- "cladewise"
+  set.seed(19)
+  seed <- .Random.seed
+  expect_error(fast_k(ctx, trait, test = TRUE, nsim = 3L, progress = FALSE),
+               "edge order metadata")
+  expect_error(match_tree_data(ctx, trait, verbose = FALSE), "edge order metadata")
+  expect_identical(.Random.seed, seed)
+  expect_identical(as.numeric(fast_k(ctx$tree, trait, progress = FALSE)), expected)
 })
