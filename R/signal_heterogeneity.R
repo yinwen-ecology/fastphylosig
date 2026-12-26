@@ -826,12 +826,15 @@ fast_hetero <- function(
 .heterogeneity_sd <- function(x) {
   if (length(x) < 2L) return(NA_real_)
   deviation <- stats::sd(x)
-  if (is.finite(deviation) && (deviation >= sqrt(.Machine$double.xmin) ||
-      (deviation == 0 && all(x == x[[1L]])))) return(deviation)
-  # Scale before squaring, then center so the mean retains near ties.
+  if (is.finite(deviation) && deviation == 0 && all(x == x[[1L]])) return(0)
+  near_tie <- abs(x[[1L]]) * sqrt(.Machine$double.eps)
+  if (is.finite(deviation) && deviation >= sqrt(.Machine$double.xmin) &&
+      deviation > near_tie) return(deviation)
+  if (any(!is.finite(x))) return(NA_real_)
+  # Match the stable native dispersion path for extreme or near-tied values.
   exponent <- min(1023, floor(log2(max(abs(x)))))
   scale <- 2^exponent
-  scaled <- x / scale
+  scaled <- sort(x / scale)
   stats::sd(scaled - scaled[[1L]]) * scale
 }
 

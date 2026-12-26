@@ -95,3 +95,38 @@ test_that("public statistic changes retain estimators, reference bank and random
   expect_error(.heterogeneity_delta_control(list(statistic='between_clades')),"require reference_test")
   expect_error(.heterogeneity_nuisance_control(list(proposal_counts=1)),"TRUE or FALSE")
 })
+
+test_that("near-tied Delta dispersion is accurate and independent of crown order", {
+  for (center in c(-1, 1, 10, -10)) {
+    x <- exp(center + c(0, 1, 2, 0, 1) * abs(center) * .Machine$double.eps)
+    log_x <- log(x)
+    expected <- stats::sd(log_x - log_x[[1L]])
+    expect_gt(expected, 0)
+    actual <- heterogeneity_delta_between_cpp(x)
+    expect_equal(actual / expected, 1, tolerance = 1e-12)
+    expect_identical(heterogeneity_delta_between_cpp(rev(x)), actual)
+    expect_identical(heterogeneity_delta_between_cpp(x[c(3, 5, 2, 1, 4)]), actual)
+    summary_sd <- fastphylosig:::.heterogeneity_sd(log_x)
+    expect_equal(summary_sd / expected, 1, tolerance = 1e-12)
+    expect_identical(fastphylosig:::.heterogeneity_sd(rev(log_x)), summary_sd)
+    expect_identical(fastphylosig:::.heterogeneity_sd(log_x[c(3, 5, 2, 1, 4)]), summary_sd)
+    expect_equal(summary_sd / actual, 1, tolerance = 1e-12)
+  }
+  expect_identical(heterogeneity_delta_between_cpp(rep(exp(1), 20L)), 0)
+})
+
+test_that("Delta between-crown tails include identical multisets outside near ties", {
+  x <- 1 - 1e-8 + c(0, 1, 5, 2, 5, 3) * .Machine$double.eps
+  observed <- heterogeneity_delta_between_cpp(x)
+  permutations <- list(rev(x), x[c(2:6, 1)], sort(x))
+  for (candidate in permutations) {
+    draw <- heterogeneity_delta_between_cpp(candidate)
+    expect_identical(draw, observed)
+    expect_true(draw >= observed)
+  }
+  expect_equal(observed / stats::sd(log(x) - log(x)[[1L]]), 1,
+               tolerance = 1e-12)
+  ordinary <- exp(c(-5, -0.5, 2, 4, 9))
+  expect_identical(heterogeneity_delta_between_cpp(ordinary),
+                   heterogeneity_delta_between_cpp(rev(ordinary)))
+})

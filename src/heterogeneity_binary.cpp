@@ -176,7 +176,7 @@ struct DTree {
     if (!w.logarithmic) {
       count_polynomials<false>(m, w);
       const long double mass = .5L*(w.p0[root][m]+w.p1[root][m]);
-      if (mass >= std::numeric_limits<long double>::min()) return;
+      if (mass > 0 && mass >= fastphylosig::long_double_workspace_min()) return;
       w.logarithmic = true;
     }
 

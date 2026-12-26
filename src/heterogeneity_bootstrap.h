@@ -26,26 +26,45 @@ inline long double hetero_variance(const std::vector<double>& x, int exponent,
 }
 inline double hetero_sd(const std::vector<double>& x) {
   if (x.size() < 2) return NA_REAL;
-  const long double variance = hetero_variance(x, 0);
-  const long double deviation = std::sqrt(std::max(0.0L, variance));
-  if constexpr (std::numeric_limits<long double>::max_exponent ==
-                std::numeric_limits<double>::max_exponent) {
-    // Center near ties before forming the mean in a double-width workspace.
-    const double near_tie = std::abs(x.front()) * std::sqrt(std::numeric_limits<double>::epsilon());
-    if (!std::isfinite(variance) || variance < std::numeric_limits<long double>::min() ||
-        deviation <= near_tie) {
-      double scale = 0;
+  const bool narrow = narrow_long_double_workspace();
+  double scale = 0;
+  const auto scaled_sd = [&]() -> double {
+    if (scale == 0) {
       for (double value : x) {
         if (!std::isfinite(value)) return NA_REAL;
         scale = std::max(scale, std::abs(value));
       }
       if (scale == 0) return 0;
-      const int exponent = std::ilogb(scale);
-      const long double origin = std::scalbn(static_cast<long double>(x.front()), -exponent);
-      return std::scalbn(std::sqrt(std::max(0.0L, hetero_variance(x, exponent, origin))), exponent);
     }
+    if (std::all_of(x.begin() + 1, x.end(), [&](double value) { return value == x.front(); })) return 0;
+    // Canonical order and a centered workspace avoid false differences
+    // between permutations of nearly identical local estimates.
+    std::vector<double> ordered(x);
+    std::sort(ordered.begin(), ordered.end());
+    const int exponent = std::ilogb(scale);
+    const long double origin = std::scalbn(static_cast<long double>(ordered.front()), -exponent);
+    return std::scalbn(std::sqrt(std::max(0.0L, hetero_variance(ordered, exponent, origin))), exponent);
+  };
+  if (narrow) {
+    // Scale before forming squares when the effective arithmetic cannot
+    // represent an extreme variance. Checking after overflow is too late on
+    // environments whose long-double range is narrower than its type limits.
+    for (double value : x) {
+      if (!std::isfinite(value)) return NA_REAL;
+      scale = std::max(scale, std::abs(value));
+    }
+    if (scale == 0) return 0;
+    const int exponent = std::ilogb(scale);
+    if (exponent > 300 || exponent < -300) return scaled_sd();
   }
-  return std::isnan(variance) ? NA_REAL : deviation;
+  const long double variance = hetero_variance(x, 0);
+  const long double deviation = std::sqrt(std::max(0.0L, variance));
+  if (std::isnan(variance)) return NA_REAL;
+  // Near ties can lose relative precision even with an extended workspace.
+  const double near_tie = std::abs(x.front()) * std::sqrt(std::numeric_limits<double>::epsilon());
+  if ((narrow && (!std::isfinite(variance) || variance < long_double_workspace_min())) ||
+      deviation <= near_tie) return scaled_sd();
+  return deviation;
 }
 inline Rcpp::List hetero_bootstrap_summary(const std::vector<double>& draws,
     double observed, bool keep_null, bool include_roundoff_ties = false) {

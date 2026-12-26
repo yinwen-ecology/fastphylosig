@@ -1,5 +1,6 @@
 #include <Rcpp.h>
 #include <array>
+#include <algorithm>
 #include "heterogeneity_bounds.h"
 #include "heterogeneity_bootstrap.h"
 
@@ -70,5 +71,14 @@ double heterogeneity_delta_between_cpp(const Rcpp::NumericVector& local) {
     if(!(x>0)||!std::isfinite(x))return NA_REAL;
     values.push_back(std::log(x));
   }
-  return fastphylosig::hetero_sd(values);
+  // The between-crown statistic is invariant to crown order. Canonicalize
+  // every input, including those outside the near-tie fallback, so exactly
+  // equal observed and simulated multisets cannot flip the upper-tail test.
+  if (values.size() < 2) return NA_REAL;
+  std::sort(values.begin(), values.end());
+  // Finite log(double) values are bounded (approximately -745 to 710);
+  // centering cannot overflow or underflow their nonzero squared contrasts.
+  const long double variance = fastphylosig::hetero_variance(
+    values, 0, static_cast<long double>(values.front()));
+  return std::sqrt(std::max(0.0L, variance));
 }

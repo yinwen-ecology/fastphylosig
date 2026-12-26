@@ -8,6 +8,29 @@
 
 namespace fastphylosig {
 
+// Some execution environments expose extended long-double types at compile
+// time but execute their arithmetic at double precision (e.g. emulated x87).
+// Detect the effective precision once; use scaled paths when working
+// arithmetic may have only the double dynamic range.
+inline bool narrow_long_double_workspace() {
+  if constexpr (std::numeric_limits<long double>::max_exponent <=
+                std::numeric_limits<double>::max_exponent) return true;
+  static const bool narrow = [] {
+    volatile long double one = 1.0L;
+    volatile long double increment = std::scalbn(1.0L,
+      -std::numeric_limits<double>::digits - 1);
+    volatile long double sum = one + increment;
+    return sum == one;
+  }();
+  return narrow;
+}
+
+inline long double long_double_workspace_min() {
+  return narrow_long_double_workspace() ?
+    static_cast<long double>(std::numeric_limits<double>::min()) :
+    std::numeric_limits<long double>::min();
+}
+
 // A common power-of-two change of units must retain each branch exactly and
 // leave normal precision for computations on the scaled tree.
 inline bool exact_normal_branch_scale(const double length, const int exponent) {

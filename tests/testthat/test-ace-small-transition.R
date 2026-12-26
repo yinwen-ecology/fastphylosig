@@ -169,3 +169,37 @@ test_that("ACE recovers the multistate likelihood when short-branch products und
   check_cycle(c(1L, 4L, 3L, 5L, 2L), "left", 1e-120)
   expect_identical(.Random.seed, seed)
 })
+
+
+test_that("three-state ACE retains rare group transitions over extreme exposure", {
+  phy <- ape::reorder.phylo(ape::read.tree(text =
+    "((a:.2,b:.4):.3,(c:.7,d:.5):.6);"), "postorder")
+  observed <- c(1L, 2L, 3L, 3L)
+  index <- .fast_ace_rate_index("ARD", 3L)$rate_index
+  f1 <- 1e40; f2 <- 1.5e40; a <- 1e-300; b <- 2e-300
+  pi <- c(f2, f1) / (f1 + f2)
+  Q <- rbind(c(-f1 - a, f1, a), c(f2, -f2 - a, a),
+             c(b * pi[1L], b * pi[2L], -b))
+  rates <- numeric(max(index)); rates[index[index > 0L]] <- Q[index > 0L]
+  lengths <- phy$edge.length * 1e300
+  ancestors <- as.matrix(expand.grid(rep(list(seq_len(3L)), phy$Nnode)))
+  states <- cbind(matrix(rep(observed, each = nrow(ancestors)), ncol = 4L), ancestors)
+  mass <- rep(1, nrow(states))
+  for (e in seq_len(nrow(phy$edge))) {
+    # Group {1,2} and state 3 form a two-state process. Inside the fast
+    # group, the residual mixing term exp(-(a+f1+f2)*t) is negligible.
+    jump <- (c(a, b) / (a + b)) * -expm1(-(a + b) * lengths[e])
+    P <- rbind(c((1 - jump[1L]) * pi, jump[1L]),
+               c((1 - jump[1L]) * pi, jump[1L]),
+               c(jump[2L] * pi, 1 - jump[2L]))
+    mass <- mass * P[states[, phy$edge[e, ], drop = FALSE]]
+  }
+  ptr <- fast_ace_fit_prepare_cpp(phy$edge, lengths, observed, index, 1L)
+  fit <- tryCatch(fast_ace_fit_liks_cpp(ptr, rates),
+                  finally = fast_ace_fit_release_cpp(ptr))
+  expect_equal(fit$deviance, -2 * log(sum(mass)), tolerance = 1e-8)
+  expected <- t(vapply(4L + seq_len(phy$Nnode), function(node) {
+    vapply(seq_len(3L), function(state) sum(mass[states[, node] == state]), numeric(1L))
+  }, numeric(3L))) / sum(mass)
+  expect_equal(fit$lik.anc, expected, tolerance = 1e-8)
+})

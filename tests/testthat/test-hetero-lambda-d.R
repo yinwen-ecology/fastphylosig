@@ -470,3 +470,28 @@ test_that("rescaled heterogeneity summaries retain adjacent estimates in either 
     expect_equal(fastphylosig:::.heterogeneity_sd(rev(x)) / expected, 1, tolerance = 1e-14)
   }
 })
+
+
+test_that("D conditional count mass survives underflow from multiple rare transitions", {
+  tree <- ape::stree(16L, "balanced")
+  tree$edge.length <- seq(.3, .9, length.out = nrow(tree$edge))
+  ordinary <- compile_tree_cpp(tree$edge, tree$edge.length, 16L)
+  data <- list(rep(c(0, 1), 8L), rep(c(0, 0, 1, 1), 4L), c(rep(0, 11L), rep(1, 5L)))
+  run <- function(scale) {
+    local <- compile_tree_cpp(tree$edge, tree$edge.length * scale, 16L)
+    set.seed(339L)
+    fit <- heterogeneity_d_calibrate_cpp(list(ordinary, ordinary, local), data,
+      39L, 19L, TRUE, TRUE)
+    list(fit = fit, seed = .Random.seed)
+  }
+  # A balanced crown with five ones needs at least two rare transitions.
+  # Individual probabilities stay normal in both fixtures; their joint
+  # conditional mass can underflow only in the more extreme fixture.
+  reference <- run(1e-80)
+  extreme <- run(1e-180)
+  expect_equal(extreme$fit$q_common, reference$fit$q_common, tolerance = 1e-5)
+  expect_identical(extreme$fit$nsim_successful, 19L)
+  expect_equal(extreme$fit$null, reference$fit$null, tolerance = 1e-12)
+  expect_identical(extreme$fit$P_heterogeneity, reference$fit$P_heterogeneity)
+  expect_identical(extreme$seed, reference$seed)
+})

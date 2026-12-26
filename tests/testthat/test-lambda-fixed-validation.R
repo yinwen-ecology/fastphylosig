@@ -273,6 +273,15 @@ test_that("the near-singular balanced-tree GLS mean equals the sample mean", {
   lambda <- grid[[length(grid) - 1L]]
   expect_equal(.lfv_oracle(tree, values, lambda)$mean, mean(values),
                tolerance = 1e-13)
+  # Independently validate the production intercept, not only the dense oracle.
+  subset <- .lfv_compiled_subset(tree)
+  X <- matrix(values[match(subset$tree$tip.label, names(values))], ncol = 1L)
+  result <- .lfv_unpack(.lfv_call(subset$compiled_tree, X, lambda), 1L, 1L)
+  expect_true(isTRUE(result$valid[1L, 1L]))
+  tol <- .lfv_gls_mean_tolerance(1L)
+  .lfv_expect_close(result$gls_mean[1L, 1L], mean(values),
+                    abs_tol = tol$abs_tol, rel_tol = tol$rel_tol,
+                    label = "near-singular balanced-tree analytic GLS mean")
 })
 
 test_that("fixed lambda retains positive variances beyond the contrast workspace range", {

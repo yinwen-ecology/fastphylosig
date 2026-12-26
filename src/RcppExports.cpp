@@ -915,7 +915,9 @@ static const R_CallMethodDef CallEntries[] = {
     {NULL, NULL, 0}
 };
 
+void fastphylosig_init(DllInfo *dll);
 RcppExport void R_init_fastphylosig(DllInfo *dll) {
     R_registerRoutines(dll, NULL, CallEntries, NULL, NULL);
     R_useDynamicSymbols(dll, FALSE);
+    fastphylosig_init(dll);
 }

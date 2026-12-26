@@ -19,6 +19,7 @@
 - **Heterogeneity tests (`fast_hetero()`)**
   - Preserve small terminal-branch increments in simulations under a shared $\lambda$. Include ties at floating-point precision in the upper tail of the dispersion test.
   - Search finite regions at both low and high shared rates in the conditional ER reference for crown $D$. Improve numerical stability when calculating probabilities of rare state counts.
+  - Canonicalize crown order for the between-crown $\Delta$ dispersion statistic so identical estimate multisets are treated as exact upper-tail ties.
   - Keep the experimental designation for $D$ and $\Delta$ heterogeneity tests.
 - **ACE, $\Delta$, and common Mk simulation**
   - Use analytic ER transition probabilities on short branches. Preserve multi-step ARD transitions on very short branches and slow or rare transitions on long branches.
@@ -29,6 +30,11 @@
   - Preserve small trait contrasts at extreme branch-length or trait scales. Validate cached traversals before using them for permutations.
   - Preserve distinct numerical categories that have identical default printed labels in $D$, ACE, $\Delta$, and crown analyses.
   - Report tree and data matching problems, missingness, grouping errors, and unavailable results for the affected trait or crown.
+
+- **Cross-platform numerical reliability**
+  - Detect effective floating-point precision and use scaled calculations for extreme lambda, conditional D, and three-state ACE cases.
+  - Stabilize near-tied clade dispersion in R summaries and native reference tests by centering and using a canonical evaluation order.
+  - Enforce registered native routine symbols and validate near-singular GLS means against independent analytic references.
 
 ### Interface and visualization
 

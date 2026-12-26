@@ -39,9 +39,6 @@ namespace {
 typedef long double ld;
 using fastphylosig::ContrastMean;
 using fastphylosig::ScaledMagnitude;
-constexpr bool narrow_workspace = std::numeric_limits<ld>::max_exponent <=
-  std::numeric_limits<double>::max_exponent;
-
 struct TreeArrays {
   int n_tip;
   int n_total;
@@ -436,11 +433,11 @@ void prepare_lambda_domain(TreeArrays& tree) {
   }
   if (!std::isfinite(tree.lambda_bound)) return;
   int tiny_boundary_tip = -1;
-  if (tree.terminal_bound_offset < std::numeric_limits<ld>::min()) {
+  if (tree.terminal_bound_offset < fastphylosig::long_double_workspace_min()) {
     const bool positive_tips = std::none_of(tree.branch.begin(), tree.branch.begin() + tree.n_tip,
       [](double value) { return value == 0; });
     if (positive_tips) {
-      if (!narrow_workspace || !constrained || !tree.wide_branches) return;
+      if (!fastphylosig::narrow_long_double_workspace() || !constrained || !tree.wide_branches) return;
       for (int tip = 0; tip < tree.n_tip; ++tip) {
         const double depth = tree.root_distance[tree.parent[tip]];
         if (depth > 0 && (tiny_boundary_tip < 0 ||
@@ -590,7 +587,8 @@ void update_lambda_gap(const TreeArrays& tree, ld offset, ld gap, LambdaWeights&
       return lambda_wide_variance(tree, node, 1 + (offset - gap), offset, gap, true);
     });
   };
-  if (narrow_workspace && tree.wide_branches) {
+  const bool narrow = fastphylosig::narrow_long_double_workspace();
+  if (narrow && tree.wide_branches) {
     wide_finish();
     return;
   }
@@ -599,7 +597,7 @@ void update_lambda_gap(const TreeArrays& tree, ld offset, ld gap, LambdaWeights&
   for (int node : tree.preorder) if (node != tree.root) {
     const ld v = lambda_gap_variance(tree, node, offset, gap);
     out.edge[node] = v;
-    if constexpr (narrow_workspace) wide = wide || fastphylosig::needs_wide_variance(v);
+    if (narrow) wide = wide || fastphylosig::needs_wide_variance(v);
   }
   if (wide) wide_finish();
   else finish_lambda_contrasts(tree, out);
@@ -630,7 +628,8 @@ void update_weights(const TreeArrays& tree, const double lambda,
       return lambda_wide_variance(tree, node, lam_use);
     });
   };
-  if (narrow_workspace && tree.wide_branches) {
+  const bool narrow = fastphylosig::narrow_long_double_workspace();
+  if (narrow && tree.wide_branches) {
     wide_finish();
     return;
   }
@@ -646,11 +645,11 @@ void update_weights(const TreeArrays& tree, const double lambda,
         : "lambda produces a negative internal edge variance";
       return;
     }
-    if constexpr (narrow_workspace) wide = wide || fastphylosig::needs_wide_variance(v);
+    if (narrow) wide = wide || fastphylosig::needs_wide_variance(v);
     // The precision passes use reciprocals and squared messages. Leave
     // headroom on double-width workspaces even for tips joined at the root.
     if (node < tree.n_tip && (v <= 1e-8L * tree.root_distance[tree.parent[node]] ||
-        (narrow_workspace && (v < 0x1p-300L || v > 0x1p300L))))
+        (narrow && (v < 0x1p-300L || v > 0x1p300L))))
       out.stable = true;
   }
   if (wide) {
@@ -1031,7 +1030,7 @@ LambdaTraitPoint evaluate_lambda_trait(const TreeArrays& tree,
   }
   const ld df = static_cast<ld>(tree.n_tip - (reml ? 1 : 0));
   const ld sig = q / df;
-  const bool recover = w.stable && (!std::isfinite(sig) || sig < std::numeric_limits<ld>::min());
+  const bool recover = wide || (w.stable && (!std::isfinite(sig) || sig < fastphylosig::long_double_workspace_min()));
   const ld log_sig = wide ? wide_q.log_value() - std::log(df) : recover ?
     w.contrasts.evaluate<true>(tree, tip_value, work.contrast_means) - std::log(df) :
     sig > 0.0L ? std::log(sig) : -std::numeric_limits<ld>::infinity();

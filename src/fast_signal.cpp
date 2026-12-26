@@ -718,9 +718,23 @@ using AceStateValues3 = std::array<long double, 3>;
 using AceTransition3 = std::array<long double, 9>;
 
 long double ace_log_add(const long double x, const long double y) {
+  if (fastphylosig::narrow_long_double_workspace()) {
+    // Use the effective arithmetic type for the infinity sentinel as well
+    // as the elementary functions. Emulated extended arithmetic may mis-handle
+    // -Inf comparisons even though its type reports the extended range.
+    const double dx = static_cast<double>(x), dy = static_cast<double>(y);
+    const double hi = std::max(dx, dy), lo = std::min(dx, dy);
+    return lo == -std::numeric_limits<double>::infinity() ?
+      hi : hi + std::log1p(std::exp(lo - hi));
+  }
   const long double hi = std::max(x, y), lo = std::min(x, y);
   return lo == -std::numeric_limits<long double>::infinity() ?
     hi : hi + std::log1p(std::exp(lo - hi));
+}
+
+bool ace_log_isfinite(long double value) {
+  return fastphylosig::narrow_long_double_workspace() ?
+    std::isfinite(static_cast<double>(value)) : std::isfinite(value);
 }
 
 long double ace_log_sum(const AceStateValues3& x) {
@@ -729,7 +743,7 @@ long double ace_log_sum(const AceStateValues3& x) {
 
 long double ace_log_normalize(long double* values, std::size_t k) {
   const long double maximum = *std::max_element(values, values + k);
-  if (!std::isfinite(maximum)) return maximum;
+  if (!ace_log_isfinite(maximum)) return maximum;
   long double sum = -std::numeric_limits<long double>::infinity();
   for (std::size_t i = 0; i < k; ++i) {
     values[i] -= maximum;
@@ -830,8 +844,7 @@ bool ace_uniformized_matrix3(const arma::mat& Q, const double length, AceTransit
 bool ace_uniformized_transition3(const arma::mat& Q, const double length, arma::mat& out) {
   AceTransition3 P;
   bool log_ratios = false;
-  if constexpr (std::numeric_limits<long double>::min_exponent ==
-                std::numeric_limits<double>::min_exponent) {
+  if (fastphylosig::narrow_long_double_workspace()) {
     const double exit = ace_largest_exit3(Q);
     if (exit > 0) for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
       if (i != j && Q(i, j) > 0 && Q(i, j) / exit < std::numeric_limits<double>::min())
@@ -1120,11 +1133,11 @@ double ace_log_pruning(const Rcpp::IntegerMatrix& edge, const arma::vec& lengths
       Rcpp::stop("edge contains node numbers outside the expected range.");
     const long double left_scale = send_up(e, left, left_message.data());
     const long double right_scale = send_up(e+1, right, right_message.data());
-    if (!std::isfinite(left_scale) || !std::isfinite(right_scale)) return -zero;
+    if (!ace_log_isfinite(left_scale) || !ace_log_isfinite(right_scale)) return -zero;
     auto* value = row(inside, parent);
     for (std::size_t i = 0; i < k; ++i) value[i] = left_message[i] + right_message[i];
     const long double scale = ace_log_normalize(value, k);
-    if (!std::isfinite(scale)) return -zero;
+    if (!ace_log_isfinite(scale)) return -zero;
     log_likelihood += left_scale + right_scale + scale;
   }
   if (out_liks && std::abs(log_likelihood) * std::numeric_limits<long double>::epsilon() > 1e-9L) {
@@ -1149,7 +1162,7 @@ double ace_log_pruning(const Rcpp::IntegerMatrix& edge, const arma::vec& lengths
         for (std::size_t i = 0; i < k; ++i) sum = ace_log_add(sum, context[i] + s[i] + p[i*k+j]);
         value[j] = sum;
       }
-      return std::isfinite(ace_log_normalize(value, k));
+      return ace_log_isfinite(ace_log_normalize(value, k));
     };
     for (int e = ne - 2; e >= 0; e -= 2) {
       if ((e & 127) == 0) Rcpp::checkUserInterrupt();
@@ -1166,7 +1179,7 @@ double ace_log_pruning(const Rcpp::IntegerMatrix& edge, const arma::vec& lengths
     out_liks->set_size(nn - nt, k);
     for (int node = nt; node < nn; ++node) {
       auto* value = row(inside, node);
-      if (!std::isfinite(ace_log_normalize(value, k))) return -zero;
+      if (!ace_log_isfinite(ace_log_normalize(value, k))) return -zero;
       for (std::size_t i = 0; i < k; ++i)
         (*out_liks)(node-nt, i) = static_cast<double>(std::exp(value[i]));
     }
